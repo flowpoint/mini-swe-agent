@@ -83,6 +83,12 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("-m", "--model", dest="model_name", help="Model to use")
     parser.add_argument("--model-class", help="Model class to use (supported: 'llamacpp')")
     parser.add_argument("--language", choices=TARGETS, help="Action language (default: config, otherwise python)")
+    parser.add_argument(
+        "--retrieval",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable local source/document search through the existing Python or Bash actions (default: disabled)",
+    )
     sandbox = parser.add_mutually_exclusive_group()
     sandbox.add_argument(
         "--sandbox",
@@ -164,6 +170,7 @@ def main(
     sandbox: str | None = None,
     sandbox_image: str | None = None,
     offline_prompt: bool | None = None,
+    retrieval: bool | None = None,
 ) -> Any:
     # Build the config from the command line arguments
     if config_spec is None:
@@ -192,6 +199,7 @@ def main(
             },
             "environment": {
                 "language": language if language is not None else UNSET,
+                "retrieval": retrieval if retrieval is not None else UNSET,
                 "environment_class": "podman" if sandbox is not None or sandbox_image is not None else UNSET,
                 "network": sandbox if sandbox is not None else UNSET,
                 "image": sandbox_image if sandbox_image is not None else UNSET,

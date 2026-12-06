@@ -6,6 +6,8 @@ llama.cpp's OpenAI-compatible endpoint is the primary target. Hosted provider en
 
 `mini` executes Python scripts in its own environment, starting a fresh, unbuffered interpreter for every action. Files persist; variables, imports, and cwd/environment changes do not persist between actions. `environments/targets.py` holds language details shared by prompting, parsing, and execution; Bash is an explicit compatibility target. Optional `--sandbox` runs actions in fresh offline Podman containers; `--ask-network` requires explicit per-script network requests and manual approval; `--online` allows network access for every sandboxed script. Offline remains the Podman default. Podman never pulls images automatically, forwards host credentials, or falls back to local execution. Network permissions are independent of audit timeouts and whitelists. For Docker isolation, run the whole CLI inside a container managed externally. Docker orchestration belongs only to the checkout-only SWE-bench runners in `benchmarks/`, which import the installed core and are excluded from wheels and source distributions.
 
+Optional `--retrieval` exposes `environments/mini_retrieval.py` through normal Python and Bash actions. It uses stdlib SQLite FTS5/BM25 over current workspace text, with bounded path/line excerpts and no persistent index or downloads. Podman mounts only this standalone helper read-only; retrieval stays inside the action sandbox. Keep the tool protocol, auditing and trajectory flow shared.
+
 ## Design priorities
 
 - Roughly minimize external dependencies, low-value features, lines of code, Python tokens, and complexity, while preserving correctness, robustness, and ease of hacking.

@@ -352,6 +352,43 @@ print(json.dumps(results))
 
 
 @pytest.mark.parametrize(
+    ("language", "command"),
+    [
+        ("python", 'from mini_retrieval import search; print(search("quartz"))'),
+        ("bash", '"$MINI_RETRIEVAL_PYTHON" -m mini_retrieval quartz'),
+    ],
+)
+def test_sandbox_retrieval_stays_offline_and_mounts_only_the_helper(
+    tmp_path: Path, podman_image: str, language: str, command: str
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "reference.md").write_text("quartz reference\n")
+    (tmp_path / "outside.md").write_text("quartz private host file\n")
+    (workspace / "outside.md").symlink_to(tmp_path / "outside.md")
+    sandbox = PodmanEnvironment(
+        image=podman_image, cwd=str(workspace), retrieval=True, language=language, output_dir=tmp_path / "outputs"
+    )
+    result = sandbox.execute({"command": command})
+    assert result["returncode"] == 0, result
+    assert result["output"] == "reference.md:1-1\n1: quartz reference\n"
+    assert result["extra"]["network_access"]["allowed"] is False
+    check = (
+        "import os; from pathlib import Path; "
+        "assert os.environ['MINI_RETRIEVAL_ROOT'] == '/workspace'; "
+        "assert list(Path('/opt/mini-retrieval').glob('*.py')) == [Path('/opt/mini-retrieval/mini_retrieval.py')]; "
+        "Path('/opt/mini-retrieval/mini_retrieval.py').write_text('overwrite')"
+    )
+    sandbox.config.language = "python"
+    denied = sandbox.execute({"command": check})
+    assert denied["returncode"] != 0
+    assert "Read-only file system" in denied["output"] or "Permission denied" in denied["output"]
+    assert sandbox.execute({"command": 'from mini_retrieval import search; print(search("quartz"))'})["output"] == (
+        "reference.md:1-1\n1: quartz reference\n"
+    )
+
+
+@pytest.mark.parametrize(
     ("kind", "body"),
     [("cpu", "sum(range(10000))"), ("io", "Path('/proc/self/stat').read_bytes(); time.sleep(0.05)")],
 )

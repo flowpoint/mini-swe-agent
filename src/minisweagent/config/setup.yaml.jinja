@@ -40,6 +40,7 @@ model:
 
 environment:  # Actions run locally unless the Podman sandbox is enabled.
   language: {{ language }}  # python or bash; every action starts a fresh interpreter.
+  # retrieval: false  # --retrieval enables local SQLite FTS5 search for Python and Bash; no downloads or persistent index.
   # interpreter: ["/path/to/venv/bin/python", "-u", "-c"]  # Python defaults to mini's interpreter, unbuffered.
   # cwd: /path/to/project  # Working directory for actions; defaults to the current directory.
   # timeout: 300  # Seconds without output or process-group CPU/I/O activity; null disables.

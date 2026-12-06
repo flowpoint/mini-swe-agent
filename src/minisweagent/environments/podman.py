@@ -18,7 +18,14 @@ from typing import BinaryIO, Literal
 from pydantic import Field
 
 from minisweagent import global_config_dir, global_data_dir, package_dir
-from minisweagent.environments.local import LocalEnvironment, LocalEnvironmentConfig, _activity, _read_output, _run
+from minisweagent.environments.local import (
+    RETRIEVAL_HELPER,
+    LocalEnvironment,
+    LocalEnvironmentConfig,
+    _activity,
+    _read_output,
+    _run,
+)
 from minisweagent.environments.targets import Target
 from minisweagent.utils.serialize import recursive_merge
 
@@ -134,11 +141,16 @@ class PodmanEnvironment(LocalEnvironment):
         self.config.cwd = str(self.workspace)
         self._temporary_root = (global_data_dir / "sandboxes").resolve()
         self._temporary_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        probe = self.target.example
+        if self.config.retrieval:
+            probe = (
+                'from mini_retrieval import search; search("setup", root="/tmp"); '
+                if self.config.language == "python"
+                else '"$MINI_RETRIEVAL_PYTHON" -m mini_retrieval setup --root /tmp >/dev/null && '
+            ) + probe
         with TemporaryDirectory(dir=self._temporary_root) as directory:
             with (Path(directory) / "probe.log").open("w+b") as log:
-                code = self._run_container(
-                    self.target.example, str(self.workspace), 10, log, network=self.config.network == "allow"
-                )
+                code = self._run_container(probe, str(self.workspace), 10, log, network=self.config.network == "allow")
                 log.seek(0)
                 output = log.read().decode("utf-8", errors="replace")
                 if code or "setup-ok\n" not in output:
@@ -221,6 +233,17 @@ class PodmanEnvironment(LocalEnvironment):
             (temporary / "containers.conf").write_text(
                 "[containers]\nenv=[]\nenv_host=false\nvolumes=[]\nmounts=[]\ndevices=[]\nannotations=[]\n"
             )
+            env, retrieval_args = dict(self.config.env), []
+            if self.config.retrieval:
+                (temporary / "mini_retrieval.py").write_bytes(RETRIEVAL_HELPER.read_bytes())
+                retrieval_args.append(
+                    f"--volume={temporary / 'mini_retrieval.py'}:/opt/mini-retrieval/mini_retrieval.py:ro,Z,nodev,nosuid,rprivate"
+                )
+                env |= {"MINI_RETRIEVAL_ROOT": "/workspace", "MINI_RETRIEVAL_PYTHON": "python3"}
+                if "PYTHONPATH" in env:
+                    env["PYTHONPATH"] = "/opt/mini-retrieval:" + env["PYTHONPATH"]
+                else:
+                    retrieval_args.append("--env-merge=PYTHONPATH=/opt/mini-retrieval:${PYTHONPATH}")
             pidfile = temporary / "pid"
             argv = [
                 *self._podman,
@@ -249,7 +272,8 @@ class PodmanEnvironment(LocalEnvironment):
                 f"--volume={self.workspace}:/workspace:rw,Z,nodev,nosuid,rprivate",
                 f"--workdir={Path('/workspace') / directory.relative_to(self.workspace)}",
                 "--env=HOME=/tmp",
-                *[f"--env={key}={value}" for key, value in self.config.env.items()],
+                *retrieval_args,
+                *[f"--env={key}={value}" for key, value in env.items()],
                 f"--entrypoint={self.interpreter[0]}",
                 "--",
                 self.image_id,
