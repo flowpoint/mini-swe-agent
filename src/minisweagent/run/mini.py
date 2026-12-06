@@ -87,8 +87,9 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--retrieval",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable local source/document search through the existing Python or Bash actions (default: disabled)",
+        help="Enable the configured retrieval backend through Python or Bash actions (default: disabled)",
     )
+    parser.add_argument("--retrieval-backend", help="Enable retrieval with an importable module:function backend")
     sandbox = parser.add_mutually_exclusive_group()
     sandbox.add_argument(
         "--sandbox",
@@ -171,6 +172,7 @@ def main(
     sandbox_image: str | None = None,
     offline_prompt: bool | None = None,
     retrieval: bool | None = None,
+    retrieval_backend: str | None = None,
 ) -> Any:
     # Build the config from the command line arguments
     if config_spec is None:
@@ -199,7 +201,8 @@ def main(
             },
             "environment": {
                 "language": language if language is not None else UNSET,
-                "retrieval": retrieval if retrieval is not None else UNSET,
+                "retrieval": retrieval if retrieval is not None else True if retrieval_backend is not None else UNSET,
+                "retrieval_backend": retrieval_backend if retrieval_backend is not None else UNSET,
                 "environment_class": "podman" if sandbox is not None or sandbox_image is not None else UNSET,
                 "network": sandbox if sandbox is not None else UNSET,
                 "image": sandbox_image if sandbox_image is not None else UNSET,

@@ -363,19 +363,36 @@ def test_sandbox_retrieval_stays_offline_and_mounts_only_the_helper(
 ):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "reference.md").write_text("quartz reference\n")
+    (workspace / "knowledge.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "assert Path('/opt/mini-retrieval/mini_retrieval.py').is_file()\n"
+        "assert 'MINI_TEST_SECRET' not in os.environ\n"
+        "assert not Path('/workspace/outside.md').exists()\n"
+        "Path('/workspace/imported').touch()\n"
+        "def search(query, *, limit, collection):\n"
+        "    return [dict(source=collection, content='Reference for ' + query)]\n"
+    )
     (tmp_path / "outside.md").write_text("quartz private host file\n")
     (workspace / "outside.md").symlink_to(tmp_path / "outside.md")
     sandbox = PodmanEnvironment(
-        image=podman_image, cwd=str(workspace), retrieval=True, language=language, output_dir=tmp_path / "outputs"
+        image=podman_image,
+        cwd=str(workspace),
+        retrieval=True,
+        language=language,
+        retrieval_backend="knowledge:search",
+        retrieval_kwargs={"collection": "manuals"},
+        env={"PYTHONPATH": "/workspace"},
+        output_dir=tmp_path / "outputs",
     )
+    assert not (workspace / "imported").exists()
     result = sandbox.execute({"command": command})
     assert result["returncode"] == 0, result
-    assert result["output"] == "reference.md:1-1\n1: quartz reference\n"
+    assert result["output"] == 'Source: "manuals"\nReference for quartz\n'
+    assert (workspace / "imported").exists()
     assert result["extra"]["network_access"]["allowed"] is False
     check = (
         "import os; from pathlib import Path; "
-        "assert os.environ['MINI_RETRIEVAL_ROOT'] == '/workspace'; "
+        "assert os.environ['MINI_RETRIEVAL_BACKEND'] == 'knowledge:search'; "
         "assert list(Path('/opt/mini-retrieval').glob('*.py')) == [Path('/opt/mini-retrieval/mini_retrieval.py')]; "
         "Path('/opt/mini-retrieval/mini_retrieval.py').write_text('overwrite')"
     )
@@ -384,8 +401,40 @@ def test_sandbox_retrieval_stays_offline_and_mounts_only_the_helper(
     assert denied["returncode"] != 0
     assert "Read-only file system" in denied["output"] or "Permission denied" in denied["output"]
     assert sandbox.execute({"command": 'from mini_retrieval import search; print(search("quartz"))'})["output"] == (
-        "reference.md:1-1\n1: quartz reference\n"
+        'Source: "manuals"\nReference for quartz\n'
     )
+
+
+@pytest.mark.parametrize(("network", "allowed"), [("none", False), ("ask", False), ("allow", True)])
+def test_sandbox_retrieval_network_stays_in_action(
+    tmp_path: Path, podman_image: str, network_server, network: str, allowed: bool
+):
+    host, port, requests = network_server
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "knowledge.py").write_text(
+        "from urllib.request import urlopen\n"
+        "def search(query, *, limit, endpoint):\n"
+        "    with urlopen(endpoint, timeout=1) as response:\n"
+        "        return [dict(source=endpoint, content=response.read().decode())]\n"
+    )
+    sandbox = PodmanEnvironment(
+        image=podman_image,
+        cwd=str(workspace),
+        network=network,
+        retrieval=True,
+        retrieval_backend="knowledge:search",
+        retrieval_kwargs={"endpoint": f"http://{host}:{port}/retrieval"},
+        env={"PYTHONPATH": "/workspace"},
+        output_dir=tmp_path / "outputs",
+    )
+    assert requests == []
+    result = sandbox.execute({"command": 'from mini_retrieval import search; print(search("query"))'})
+    assert (result["returncode"] == 0) is allowed, result
+    assert result["extra"]["network_access"]["allowed"] is allowed
+    assert requests == (["/retrieval"] if allowed else [])
+    if allowed:
+        assert "network-ok" in result["output"]
 
 
 @pytest.mark.parametrize(

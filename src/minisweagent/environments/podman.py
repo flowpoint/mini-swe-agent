@@ -144,9 +144,9 @@ class PodmanEnvironment(LocalEnvironment):
         probe = self.target.example
         if self.config.retrieval:
             probe = (
-                'from mini_retrieval import search; search("setup", root="/tmp"); '
+                "import mini_retrieval; "
                 if self.config.language == "python"
-                else '"$MINI_RETRIEVAL_PYTHON" -m mini_retrieval setup --root /tmp >/dev/null && '
+                else '"$MINI_RETRIEVAL_PYTHON" -c "import mini_retrieval" && '
             ) + probe
         with TemporaryDirectory(dir=self._temporary_root) as directory:
             with (Path(directory) / "probe.log").open("w+b") as log:
@@ -239,7 +239,7 @@ class PodmanEnvironment(LocalEnvironment):
                 retrieval_args.append(
                     f"--volume={temporary / 'mini_retrieval.py'}:/opt/mini-retrieval/mini_retrieval.py:ro,Z,nodev,nosuid,rprivate"
                 )
-                env |= {"MINI_RETRIEVAL_ROOT": "/workspace", "MINI_RETRIEVAL_PYTHON": "python3"}
+                env |= {"MINI_RETRIEVAL_PYTHON": "python3", **self._retrieval_env()}
                 if "PYTHONPATH" in env:
                     env["PYTHONPATH"] = "/opt/mini-retrieval:" + env["PYTHONPATH"]
                 else:
