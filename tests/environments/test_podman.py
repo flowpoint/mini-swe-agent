@@ -320,6 +320,37 @@ with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOut
     assert requests == ["/once"]
 
 
+def test_online_scripts_have_network_without_terminal_approval(tmp_path: Path, podman_image: str, network_server):
+    host, port, requests = network_server
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    result = _python(
+        r"""
+import json, sys
+from minisweagent.environments.podman import PodmanEnvironment
+env = PodmanEnvironment(image=sys.argv[1], cwd=sys.argv[2], network='allow')
+results = []
+for header in ('', '# network: local test server\n', '# network:\n'):
+    action = {'command': header + 'import urllib.request; print(urllib.request.urlopen(' + repr(sys.argv[3]) +
+              ', timeout=1).read().decode())'}
+    results.append(env.execute(action))
+    assert action['network_access']['allowed'] is True
+print(json.dumps(results))
+""",
+        tmp_path,
+        podman_image,
+        str(workspace),
+        f"http://{host}:{port}/online",
+    )
+    assert result.returncode == 0, result.stderr
+    for output in json.loads(result.stdout):
+        assert output["returncode"] == 0, output
+        assert output["output"] == "network-ok\n"
+        assert output["extra"]["network_access"]["policy"] == "allow"
+        assert output["extra"]["network_access"]["allowed"] is True
+    assert requests == ["/online"] * 3
+
+
 @pytest.mark.parametrize(
     ("kind", "body"),
     [("cpu", "sum(range(10000))"), ("io", "Path('/proc/self/stat').read_bytes(); time.sleep(0.05)")],

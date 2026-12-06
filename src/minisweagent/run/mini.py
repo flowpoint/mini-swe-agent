@@ -31,7 +31,7 @@ DEFAULT_OUTPUT_FILE = global_data_dir / "trajectories" / "latest.traj.json"
 
 _HELP_TEXT = """Run mini-SWE-agent in your local environment.
 
-Actions run locally by default. Use --sandbox for offline Podman execution, or --ask-network for per-script network approval.
+Actions run locally by default. Podman modes: --sandbox (offline), --ask-network (per-script network approval), --online (network allowed).
 
 Create a config before running: mini setup
 For a remote server: mini setup --base-url http://host:8080/v1
@@ -97,6 +97,13 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         action="store_const",
         const="ask",
         help="Podman sandbox; scripts starting with '# network: reason' require a typed yes to enable network once",
+    )
+    sandbox.add_argument(
+        "--online",
+        dest="sandbox",
+        action="store_const",
+        const="allow",
+        help="Podman sandbox with network access allowed for every script; offline is the sandbox default",
     )
     parser.add_argument("--sandbox-image", help="Existing local image for sandbox actions; images are never pulled")
     parser.add_argument(

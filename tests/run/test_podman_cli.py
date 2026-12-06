@@ -56,7 +56,7 @@ def _cli(tmp_path: Path, url: str, *options: str, environment: dict | None = Non
 
 @pytest.mark.parametrize(
     ("options", "settings"),
-    [(["--sandbox"], {}), (["--ask-network"], {}), ([], {"environment_class": "podman"})],
+    [(["--sandbox"], {}), (["--ask-network"], {}), (["--online"], {}), ([], {"environment_class": "podman"})],
 )
 def test_sandbox_requires_explicit_image_before_model_access(tmp_path: Path, model_api, options: list, settings: dict):
     url, _, calls = model_api
@@ -72,6 +72,7 @@ def test_sandbox_requires_explicit_image_before_model_access(tmp_path: Path, mod
     [
         (["--sandbox", "--sandbox-image", "localhost/test"], {}),
         (["--ask-network", "--sandbox-image", "localhost/test"], {}),
+        (["--online", "--sandbox-image", "localhost/test"], {}),
         (["--sandbox-image", "localhost/test"], {}),
         ([], {"environment_class": "podman", "image": "localhost/test"}),
     ],
@@ -85,15 +86,25 @@ def test_missing_podman_never_falls_back_to_local(tmp_path: Path, model_api, opt
     assert not (tmp_path / "data/mini-swe-agent/trajectories").exists()
 
 
-def test_conflicting_sandbox_flags_are_rejected(tmp_path: Path, model_api):
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("--sandbox", "--ask-network"), ("--sandbox", "--online"), ("--ask-network", "--online")],
+)
+def test_conflicting_sandbox_flags_are_rejected(tmp_path: Path, model_api, first: str, second: str):
     url, _, calls = model_api
-    result = _cli(tmp_path, url, "--sandbox", "--ask-network")
+    result = _cli(tmp_path, url, first, second)
     assert result.returncode == 2
     assert "not allowed with argument" in result.stderr
     assert calls == []
 
 
-def test_cli_sandbox_keeps_model_access_and_saves_decisions(tmp_path: Path, model_api, podman_image: str):
+@pytest.mark.parametrize(
+    ("mode", "policy", "allowed"),
+    [("--sandbox", "none", False), ("--online", "allow", True)],
+)
+def test_cli_sandbox_keeps_model_access_and_saves_decisions(
+    tmp_path: Path, model_api, podman_image: str, mode: str, policy: str, allowed: bool
+):
     url, routes, calls = model_api
     routes["/llama/v1/chat/completions"] = (
         200,
@@ -105,7 +116,7 @@ def test_cli_sandbox_keeps_model_access_and_saves_decisions(tmp_path: Path, mode
     result = _cli(
         tmp_path,
         url,
-        "--sandbox",
+        mode,
         "--sandbox-image",
         podman_image,
         "--language",
@@ -116,10 +127,13 @@ def test_cli_sandbox_keeps_model_access_and_saves_decisions(tmp_path: Path, mode
     assert (tmp_path / "workspace/executed").exists()
     assert [call[0] for call in calls] == ["GET", "POST"]
     trajectory = json.loads((tmp_path / "data/mini-swe-agent/trajectories/latest.traj.json").read_text())
-    assert trajectory["info"]["config"]["environment"]["network"] == "none"
+    assert trajectory["info"]["config"]["environment"]["network"] == policy
     assert trajectory["info"]["config"]["environment"]["language"] == "python"
-    assert trajectory["messages"][-1]["extra"]["network_access"]["allowed"] is False
+    assert trajectory["messages"][-1]["extra"]["network_access"]["allowed"] is allowed
     assert trajectory["messages"][-1]["extra"]["sandbox_image"]
+    system_prompt = calls[-1][2]["messages"][0]["content"]
+    assert ("Network access is allowed." in system_prompt) is allowed
+    assert ("do not run anything that requires internet access" in system_prompt) is not allowed
 
 
 def test_unavailable_image_fails_before_model_access(tmp_path: Path, model_api, podman_image: str):

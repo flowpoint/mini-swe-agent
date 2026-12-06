@@ -1,4 +1,4 @@
-"""Optional local Podman sandbox; network grants belong to one script only."""
+"""Optional local Podman sandbox with none/ask/allow network policies."""
 
 import json
 import os
@@ -29,7 +29,7 @@ class SandboxError(RuntimeError):
 
 class PodmanEnvironmentConfig(LocalEnvironmentConfig):
     image: str = Field(min_length=1)
-    network: Literal["none", "ask"] = "none"
+    network: Literal["none", "ask", "allow"] = "none"
     offline_prompt: bool = True
 
 
@@ -85,7 +85,7 @@ class PodmanEnvironment(LocalEnvironment):
     def __init__(self, **kwargs):
         super().__init__(config_class=PodmanEnvironmentConfig, **kwargs)
         if not (executable := shutil.which("podman")):
-            raise SandboxError("Podman is required for --sandbox/--ask-network; local execution is disabled")
+            raise SandboxError("Podman is required for sandbox execution; local execution is disabled")
         self._podman = [executable, "--remote=false", "--default-mounts-file=/dev/null"]
         self.workspace = Path(self.config.cwd or Path.cwd()).resolve(strict=True)
         if not self.workspace.is_dir() or ":" in str(self.workspace):
@@ -136,7 +136,9 @@ class PodmanEnvironment(LocalEnvironment):
         self._temporary_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         with TemporaryDirectory(dir=self._temporary_root) as directory:
             with (Path(directory) / "probe.log").open("w+b") as log:
-                code = self._run_container(self.target.example, str(self.workspace), 10, log, network=False)
+                code = self._run_container(
+                    self.target.example, str(self.workspace), 10, log, network=self.config.network == "allow"
+                )
                 log.seek(0)
                 output = log.read().decode("utf-8", errors="replace")
                 if code or "setup-ok\n" not in output:
@@ -165,11 +167,11 @@ class PodmanEnvironment(LocalEnvironment):
     @property
     def target(self) -> Target:
         instructions = "Actions run in a fresh Podman container at /workspace. Only workspace files persist. "
-        instructions += (
-            "Networking is blocked. To request network access, put '# network: <reason>' on the first line of the script; the user must explicitly approve every such script. Unmarked scripts stay offline. Do not retry a partially executed script blindly."
-            if self.config.network == "ask"
-            else "Networking is disabled, including network requests declared by a script."
-        )
+        instructions += {
+            "none": "Networking is disabled, including network requests declared by a script.",
+            "ask": "Networking is blocked. To request network access, put '# network: <reason>' on the first line of the script; the user must explicitly approve every such script. Unmarked scripts stay offline. Do not retry a partially executed script blindly.",
+            "allow": "Network access is allowed.",
+        }[self.config.network]
         if self.config.network == "none" and self.config.offline_prompt:
             instructions += " Use only local resources; do not run anything that requires internet access."
         return replace(super().target, instructions=super().target.instructions + " " + instructions)
@@ -187,9 +189,9 @@ class PodmanEnvironment(LocalEnvironment):
             "policy": self.config.network,
             "requested": reason is not None,
             "reason": reason,
-            "allowed": False,
+            "allowed": self.config.network == "allow",
         }
-        if reason is not None:
+        if reason is not None and not access["allowed"]:
             access["allowed"] = self.config.network == "ask" and _approve_network(command, reason)
             if not access["allowed"]:
                 return {

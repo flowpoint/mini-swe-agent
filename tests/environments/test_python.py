@@ -55,7 +55,7 @@ def test_python_errors_are_observations_and_completion_still_works(tmp_path: Pat
     env = LocalEnvironment(cwd=str(tmp_path), output_dir=tmp_path)
     for source, error in [
         ("if True print('bad')", "SyntaxError"),
-        ("    print('bad')", "IndentationError"),
+        ("print('first')\n    print('bad')", "IndentationError"),
         ("1 / 0", "ZeroDivisionError"),
     ]:
         result = env.execute({"command": source})

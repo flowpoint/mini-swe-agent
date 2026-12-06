@@ -45,7 +45,7 @@ environment:  # Actions run locally unless the Podman sandbox is enabled.
   # timeout: 300  # Seconds without output or process-group CPU/I/O activity; null disables.
   # max_output_bytes: 16384  # Head/tail excerpt for the model; full logs are kept beside the trajectory.
   # output_dir: /path/to/logs  # Override the command-log directory.
-  # environment_class: podman  # --sandbox enables offline containers; --ask-network enables per-script requests.
+  # environment_class: podman  # --sandbox: offline; --ask-network: per-script approval; --online: network allowed.
   # image: localhost/agent-workspace:latest  # Must already exist locally; mini never pulls images.
-  # network: none  # Podman: none or ask. '# network: reason' requests one script's access; ask requires typed yes.
+  # network: none  # Podman: none (default), ask or allow. 'ask' requires '# network: reason' and a typed yes per script.
   # offline_prompt: true  # Podman network:none: tell the model to avoid internet-dependent operations; --no-offline-prompt disables.
