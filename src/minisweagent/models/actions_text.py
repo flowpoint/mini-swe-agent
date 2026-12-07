@@ -13,13 +13,14 @@ def parse_regex_actions(
 ) -> list[dict]:
     """Parse actions from text content using regex. Raises FormatError if not exactly one action.
 
-    ``template_kwargs`` are extra variables exposed to ``format_error_template`` (e.g.
-    ``{"finish_reason": ...}`` so a template can report a ``max_tokens`` truncation -- which shows
-    up here as zero parsed actions -- instead of a generic format error).
+    ``template_kwargs`` exposes response metadata, including ``finish_reason``.
+    A length stop does not explain whether the action format itself was valid.
     """
     actions = re.findall(action_regex, content, re.DOTALL)
     if len(actions) != 1 or not actions[0].strip():
         error_msg = f"Expected exactly 1 nonempty action, found {len(actions)}."
+        if (template_kwargs or {}).get("finish_reason") == "length":
+            error_msg += " Generation stopped at a token limit (finish_reason=length)."
         raise FormatError(
             {
                 "role": "user",

@@ -48,9 +48,5 @@ model:
     {{output.output -}}
     </output>
   format_error_template: |
-    {% if finish_reason is defined and finish_reason == "length" -%}
-    Your previous response was cut off before it contained a complete action. Respond more concisely.
-    {% else -%}
     Format error: {{error}}
-    {% endif %}
     Respond with exactly one fenced `{{target.language}}` block containing the next script.
