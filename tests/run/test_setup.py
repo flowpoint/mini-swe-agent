@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import yaml
 
+from tests.agents.test_compaction import chat_prompt, count_payload
+
 
 def chat_response(content: str, finish_reason: str = "stop") -> dict:
     return {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}]}
@@ -31,7 +33,7 @@ def model_api(request):
             200,
             {
                 "default_generation_settings": {
-                    "n_ctx": 2048,
+                    "n_ctx": 16384,
                     "params": {"temperature": 0.6, "max_tokens": -1, "top_p": 0.9, "top_k": 30},
                 },
             },
@@ -51,7 +53,19 @@ def model_api(request):
             self.reply()
 
         def do_POST(self):
-            calls.append(("POST", self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if (self.path.endswith("/apply-template") or self.path.endswith("/tokenize")) and self.path not in routes:
+                body = (
+                    {"prompt": chat_prompt(payload)}
+                    if self.path.endswith("/apply-template")
+                    else {"tokens": [0, *payload["content"].encode()]}
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+                return
+            calls.append(("POST", self.path, payload))
             self.reply()
 
         def reply(self):
@@ -107,16 +121,17 @@ def test_setup_detects_settings_and_default_run_uses_them(tmp_path: Path, model_
     assert config["model"]["model_name"] == "test:model"
     assert config["model"]["verify_ssl"] is True
     assert config["environment"]["language"] == "python"
-    assert config["model"]["model_kwargs"] == {"temperature": 0.6, "max_tokens": 1024}
+    assert config["model"]["model_kwargs"] == {"temperature": 0.6}
+    assert config["model"]["context_window"] == 16384
     assert "# top_p: 0.9" in path.read_text()
     assert "#   step_limit: 0" in path.read_text()
     assert "#   audit_timeout: 0" in path.read_text()
     assert result.stdout.splitlines() == [
         f"api: {url}/v1",
         'model: "test:model"',
-        "context: 2048",
+        "context: 16384",
         "temperature: 0.6 (detected)",
-        "max_tokens: 1024 (client reply limit)",
+        "max_tokens: auto (shared token budget)",
         "tested: python interpreter, chat completion and action format",
         f"wrote: {path}",
     ]
@@ -138,9 +153,10 @@ def test_setup_detects_settings_and_default_run_uses_them(tmp_path: Path, model_
     assert calls[-1][0:2] == ("POST", "/llama/v1/chat/completions")
     assert calls[-1][2]["model"] == "test:model"
     assert calls[-1][2]["temperature"] == 0.6
-    assert calls[-1][2]["max_tokens"] == 1024
-    assert {key: value for key, value in calls[2][2].items() if key != "messages"} == {
-        key: value for key, value in calls[-1][2].items() if key != "messages"
+
+    assert 4096 < calls[-1][2]["max_tokens"] <= int(0.75 * 16384) - count_payload(calls[-1][2]) - 128
+    assert {key: value for key, value in calls[2][2].items() if key not in {"messages", "max_tokens"}} == {
+        key: value for key, value in calls[-1][2].items() if key not in {"messages", "max_tokens"}
     }
     trajectory = tmp_path / "data/mini-swe-agent/trajectories/latest.traj.json"
     assert json.loads(trajectory.read_text())["info"]["exit_status"] == "Submitted"
@@ -153,6 +169,8 @@ def test_setup_generic_api_and_explicit_model(tmp_path: Path, model_api):
     routes["/llama/v1/models"] = (200, {"data": [{"id": "z-last"}, {"id": model}, {"id": "a-first"}]})
     routes["/llama/props"] = (404, {})
     result = run_cli(tmp_path, "setup", "--base-url", url)
+    assert result.returncode != 0 and "--context-window" in result.stderr
+    result = run_cli(tmp_path, "setup", "--base-url", url, "--context-window", "16384")
     assert result.returncode == 0, result.stderr
     path = tmp_path / "config/mini-swe-agent/mini.yaml"
     assert yaml.safe_load(path.read_text())["model"]["model_name"] == "a-first"
@@ -162,13 +180,13 @@ def test_setup_generic_api_and_explicit_model(tmp_path: Path, model_api):
     assert result.returncode != 0
     assert "not found" in result.stderr
     assert path.read_bytes() == original
-    result = run_cli(tmp_path, "setup", "--base-url", url, "--model", model, "--force")
+    result = run_cli(tmp_path, "setup", "--base-url", url, "--model", model, "--force", "--context-window", "16384")
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     config = yaml.safe_load((tmp_path / "config/mini-swe-agent/mini.yaml").read_text())
     assert config["model"]["model_name"] == model
-    assert config["model"]["model_kwargs"] == {"temperature": 0, "max_tokens": 4096}
-    assert "context: not advertised" in result.stdout
+    assert config["model"]["model_kwargs"] == {"temperature": 0}
+    assert "context: 16384" in result.stdout
     assert "temperature: 0 (client default)" in result.stdout
     assert calls[-1][2]["model"] == model
 
@@ -500,3 +518,29 @@ def test_invalid_check_timeout_fails_before_launch(tmp_path: Path, command: str,
     assert result.stdout == ""
     assert not (tmp_path / "config/mini-swe-agent/mini.yaml").exists()
     assert not (tmp_path / "data").exists()
+
+
+def test_hosted_setup_requires_and_tests_an_exact_tokenizer_hook(tmp_path: Path, model_api):
+    url, routes, calls = model_api
+    routes["/llama/props"] = (404, {})
+    routes["/llama/apply-template"] = (404, {})
+    config = tmp_path / "config/mini-swe-agent/mini.yaml"
+    result = run_cli(tmp_path, "setup", "--base-url", url, "--context-window", "16384")
+    assert result.returncode != 0 and "model.token_counter" in result.stderr
+    assert not config.exists()
+    (tmp_path / "my_tokens.py").write_text(
+        "import json\n"
+        "def count(payload):\n"
+        "    prompt = json.dumps({k: payload[k] for k in ('messages', 'tools') if k in payload}, ensure_ascii=False) + '<assistant>'\n"
+        "    return 1 + len(prompt.encode())\n"
+    )
+    before = len(calls)
+    result = run_cli(
+        tmp_path, "setup", "--base-url", url, "--context-window", "16384", "--token-counter", "my_tokens:count"
+    )
+    assert result.returncode == 0, result.stderr
+    assert [call[0] for call in calls[before:]] == ["GET", "GET", "POST"]
+    assert yaml.safe_load(config.read_text())["model"]["token_counter"] == "my_tokens:count"
+    result = run_cli(tmp_path, "-t", "finish", "--exit-immediately")
+    assert result.returncode == 0, result.stderr
+    assert [call[1] for call in calls[-2:]] == ["/llama/v1/models", "/llama/v1/chat/completions"]

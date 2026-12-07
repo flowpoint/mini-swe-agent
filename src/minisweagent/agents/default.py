@@ -12,11 +12,11 @@ from importlib import import_module
 from pathlib import Path
 
 from jinja2 import StrictUndefined, Template
-from pydantic import BaseModel, Field, field_serializer
+from pydantic import BaseModel, Field, field_serializer, model_validator
 
 from minisweagent import Environment, Model, __version__
+from minisweagent.agents.compaction import compact, context_error
 from minisweagent.exceptions import (
-    ContextLimitExceeded,
     FormatError,
     InterruptAgentFlow,
     LimitsExceeded,
@@ -35,8 +35,9 @@ class AgentConfig(BaseModel, extra="forbid"):
     """Template for the first user message specifying the task (the second message overall)."""
     step_limit: int = Field(default=0, ge=0)
     """Maximum number of model calls; 0 means unlimited."""
-    max_context_chars: int = Field(default=65536, gt=0)
-    """Bound model-visible text; the full trajectory remains saved. Override compact() to customize."""
+    compaction_trigger: float = Field(default=0.75, gt=0, lt=1)
+    compaction_target: float = Field(default=0.25, gt=0, lt=1)
+
     wall_time_limit_seconds: int = 0
     """Stop agent after this many seconds of wall-clock time. 0 means no limit."""
     max_consecutive_format_errors: int = 3
@@ -45,6 +46,12 @@ class AgentConfig(BaseModel, extra="forbid"):
     """Save the trajectory to this path."""
     audit_timeout: float = Field(default=0.0, ge=0)
     """Seconds to audit each command: 0 runs immediately; infinity requires explicit continuation."""
+
+    @model_validator(mode="after")
+    def check_compaction(self):
+        if self.compaction_target >= self.compaction_trigger:
+            raise ValueError("compaction_target must be below compaction_trigger")
+        return self
 
     @field_serializer("audit_timeout", when_used="json")
     def serialize_audit_timeout(self, value: float) -> float | str:
@@ -56,6 +63,10 @@ class DefaultAgent:
         """See the `AgentConfig` class for permitted keyword arguments."""
         self.config = config_class(**kwargs)
         self.messages: list[dict] = []
+        self._active_messages: list[dict] = []
+        self._active_offset = 0
+        self._history_tokens = 0
+        self.compactions: list[dict] = []
         self.model = model
         self.env = env
         self.extra_template_vars = {}
@@ -82,6 +93,11 @@ class DefaultAgent:
 
     def add_messages(self, *messages: dict) -> list[dict]:
         self.logger.debug(messages)  # set log level to debug to see
+        if self.compactions and self.compactions[-1].get("awaiting_prefill"):
+            for message in messages:
+                if metrics := message.get("extra", {}).get("metrics"):
+                    self.compactions[-1].update(resume_metrics=metrics, awaiting_prefill=False)
+                    break
         self.messages.extend(messages)
         return list(messages)
 
@@ -103,6 +119,7 @@ class DefaultAgent:
         """Run step() until agent is finished. Returns dictionary with exit_status, submission keys."""
         self.extra_template_vars |= {"task": task, **kwargs}
         self.messages = []
+        self._active_messages, self._active_offset, self.compactions = [], 0, []
         self.add_messages(
             self.model.format_message(role="system", content=self._render_template(self.config.system_template)),
             self.model.format_message(role="user", content=self._render_template(self.config.instance_template)),
@@ -142,8 +159,40 @@ class DefaultAgent:
         """Query the LM, execute actions."""
         return self.execute_actions(self.query())
 
+    @property
+    def active_messages(self) -> list[dict]:
+        return self._active_messages + self.messages[self._active_offset :]
+
     def query(self) -> dict:
-        """Query the model and return model messages. Override to add hooks."""
+        """Compact synchronously, then sample within the shared context budget."""
+        self._check_limits()
+        self._history_tokens = 0
+        self._active_messages = self.compact(self.active_messages)
+        self._active_offset = len(self.messages)
+        self.save(self.config.output_path)
+        self._check_limits()
+        input_tokens = self.model.count_tokens(self._active_messages)
+        output_tokens = min(
+            self.model.output_budget(input_tokens),
+            int(self.model.context_window * self.config.compaction_trigger)
+            - max(input_tokens, self._history_tokens)
+            - self.model.config.context_margin,
+        )
+        if output_tokens < 1:
+            raise context_error(
+                "Active prompt leaves no generation headroom within model.context_window; history retained."
+            )
+        self.n_calls += 1
+        message = self.model.query(
+            self._active_messages,
+            target=self.env.target,
+            max_tokens=output_tokens,
+            rebuild_cache=bool(self.compactions and self.compactions[-1].get("awaiting_prefill")),
+        )
+        self.add_messages(message)
+        return message
+
+    def _check_limits(self) -> None:
         if 0 < self.config.step_limit <= self.n_calls:
             raise LimitsExceeded(
                 {
@@ -160,48 +209,10 @@ class DefaultAgent:
                     "extra": {"exit_status": "TimeExceeded", "submission": ""},
                 }
             )
-        messages = self.compact(self.messages)
-        self.n_calls += 1
-        message = self.model.query(messages, target=self.env.target)
-        self.add_messages(message)
-        return message
 
     def compact(self, messages: list[dict]) -> list[dict]:
-        """Keep the task, user corrections and recent complete turns; never edit history."""
-        if sum(len(m["content"]) for m in messages) <= self.config.max_context_chars:
-            return messages
-        notice = {
-            "role": "user",
-            "content": "[Older turns omitted from context; full history remains in the trajectory.]",
-        }
-        groups = [messages[:2]]
-        for message in messages[2:]:
-            if len(groups) == 1 or message["role"] == "assistant" or message.get("extra", {}).get("interrupt_type"):
-                groups.append([])
-            groups[-1].append(message)
-        keep = {0, len(groups) - 1} | {
-            i
-            for i, group in enumerate(groups)
-            if any(m.get("extra", {}).get("interrupt_type", "").startswith("User") for m in group)
-        }
-        sizes = [sum(len(m["content"]) for m in group) for group in groups]
-        remaining = self.config.max_context_chars - len(notice["content"]) - sum(sizes[i] for i in keep)
-        if remaining < 0:
-            raise ContextLimitExceeded(
-                {
-                    "role": "exit",
-                    "content": "Task, corrections and latest turn exceed max_context_chars; increase it or override compact().",
-                    "extra": {"exit_status": "ContextLimitExceeded", "submission": ""},
-                }
-            )
-        for i in reversed(range(1, len(groups))):
-            if i in keep:
-                continue
-            if sizes[i] > remaining:
-                break
-            keep.add(i)
-            remaining -= sizes[i]
-        return groups[0] + [notice] + [m for i in sorted(keep - {0}) for m in groups[i]]
+        """Replace active history with one global memory; full history remains saved."""
+        return compact(self, messages)
 
     def execute_actions(self, message: dict) -> list[dict]:
         """Execute actions in message, add observation messages, return them."""
@@ -249,7 +260,7 @@ class DefaultAgent:
         last_message = self.messages[-1] if self.messages else {}
         last_extra = last_message.get("extra", {})
         usage = Counter()
-        for message in self.messages:
+        for message in [*self.messages, *(event.get("response", {}) for event in self.compactions)]:
             if isinstance(reported := message.get("extra", {}).get("usage"), dict):
                 usage.update({k: v for k, v in reported.items() if type(v) is int})
         agent_data = {
@@ -268,6 +279,8 @@ class DefaultAgent:
                 "submission": last_extra.get("submission", ""),
             },
             "messages": self.messages,
+            "active_messages": self.active_messages,
+            "compactions": self.compactions,
             "trajectory_format": "mini-swe-agent-1.1",
         }
         return recursive_merge(agent_data, self.model.serialize(), self.env.serialize(), *extra_dicts)

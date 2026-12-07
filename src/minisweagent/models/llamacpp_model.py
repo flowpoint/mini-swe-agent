@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import time
+from importlib import import_module
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -68,6 +69,10 @@ class LlamaCppModelConfig(BaseModel, extra="forbid"):
     connect_timeout: float | None = Field(default=10, gt=0, allow_inf_nan=False)
     api_key_env: str | None = Field(default=None, min_length=1)
     verify_ssl: bool = True
+    context_window: int | None = Field(default=None, gt=0)
+    context_margin: int = Field(default=128, ge=0)
+    token_counter: str | None = None
+    """Optional module:function accepting the complete chat payload and returning an exact token count."""
     model_kwargs: dict[str, Any] = Field(default_factory=dict)
     action_regex: str | None = None
     format_error_template: str = (
@@ -86,6 +91,79 @@ class LlamaCppModel:
             session or requests.Session(), self.config.api_key_env, verify_ssl=self.config.verify_ssl
         )
         self._api_url = f"{normalize_base_url(self.config.base_url)}/chat/completions"
+
+    @property
+    def context_window(self) -> int:
+        if self.config.context_window is None:
+            data = self._context_request("props", model=self.config.model_name)
+            settings = data.get("default_generation_settings")
+            size = settings.get("n_ctx") if isinstance(settings, dict) else None
+            if type(size) is not int or size <= 0:
+                raise LlamaCppProtocolError("Set model.context_window to the server's actual context capacity")
+            self.config.context_window = size
+        return self.config.context_window
+
+    def _context_request(self, path: str, payload: dict | None = None, **params) -> dict:
+        url = f"{self._api_url.removesuffix('/v1/chat/completions')}/{path}"
+        with self.session.request(
+            "GET" if payload is None else "POST",
+            url,
+            json=payload,
+            params=params,
+            timeout=self._timeout,
+            allow_redirects=False,
+        ) as response:
+            if response.status_code in {404, 405, 501}:
+                raise LlamaCppError(
+                    f"Endpoint /{path} unavailable: exact context budgeting requires llama.cpp's /props, "
+                    "/apply-template and /tokenize, or model.context_window plus a model.token_counter hook"
+                )
+            if response.status_code != 200:
+                raise self._http_error(response)
+            data = response.json()
+        if not isinstance(data, dict):
+            raise LlamaCppProtocolError(f"/{path} must return a JSON object")
+        return data
+
+    def _payload(self, messages: list[dict], **kwargs) -> dict:
+        return (
+            self.config.model_kwargs
+            | kwargs
+            | {
+                "model": self.config.model_name,
+                "messages": self._prepare_messages_for_api(messages),
+                "stream": True,
+            }
+        )
+
+    def count_tokens(self, messages: list[dict], **kwargs) -> int:
+        """Count the actual chat template, including tool definitions and generation prefix."""
+        payload = self._payload(messages, **kwargs)
+        if self.config.token_counter:
+            module, name = self.config.token_counter.split(":", 1)
+            count = getattr(import_module(module), name)(payload)
+        else:
+            prompt = self._context_request("apply-template", payload)["prompt"]
+            tokens = self._context_request(
+                "tokenize",
+                {
+                    "model": self.config.model_name,
+                    "content": prompt,
+                    "add_special": True,
+                    "parse_special": True,
+                },
+            )["tokens"]
+            if not isinstance(tokens, list) or any(type(token) is not int for token in tokens):
+                raise LlamaCppProtocolError("/tokenize must return a list of token IDs")
+            count = len(tokens)
+        if type(count) is not int or count < 0:
+            raise LlamaCppProtocolError("Token counter must return a nonnegative integer")
+        return count
+
+    def output_budget(self, input_tokens: int) -> int:
+        available = self.context_window - input_tokens - self.config.context_margin
+        limits = [self.config.model_kwargs.get(key) for key in ("max_tokens", "max_completion_tokens", "n_predict")]
+        return min([available, *[value for value in limits if type(value) is int and value > 0]])
 
     @property
     def _timeout(self) -> tuple[float | None, float | None]:
@@ -121,8 +199,8 @@ class LlamaCppModel:
         if not any(isinstance(item, dict) and item.get("id") == self.config.model_name for item in data["data"]):
             raise LlamaCppError(f"Model {self.config.model_name!r} is not available at {self.config.base_url}")
 
-    def _request(self, payload: dict) -> requests.Response:
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
+    def _request(self, payload: dict, *, attempts: int = _MAX_ATTEMPTS) -> requests.Response:
+        for attempt in range(1, attempts + 1):
             try:
                 response = self.session.post(
                     self._api_url,
@@ -133,15 +211,15 @@ class LlamaCppModel:
                     allow_redirects=False,
                 )
             except _RETRY_REQUEST_EXCEPTIONS as e:
-                if attempt == _MAX_ATTEMPTS:
+                if attempt == attempts:
                     raise LlamaCppError(
-                        f"llama.cpp request failed after {_MAX_ATTEMPTS} attempts: {type(e).__name__}: {e}"
+                        f"llama.cpp request failed after {attempts} attempts: {type(e).__name__}: {e}"
                     ) from e
                 logger.warning(
                     "Transient llama.cpp connection failure (%s), retrying attempt %d/%d",
                     type(e).__name__,
                     attempt + 1,
-                    _MAX_ATTEMPTS,
+                    attempts,
                 )
                 time.sleep(2 ** (attempt - 1))
                 continue
@@ -149,7 +227,7 @@ class LlamaCppModel:
                 raise LlamaCppError(f"llama.cpp request failed without retry: {type(e).__name__}: {e}") from e
 
             if response.status_code in _RETRY_STATUS_CODES:
-                if attempt == _MAX_ATTEMPTS:
+                if attempt == attempts:
                     with response:
                         raise self._http_error(response)
                 response.close()
@@ -157,7 +235,7 @@ class LlamaCppModel:
                     "Transient llama.cpp HTTP %d, retrying attempt %d/%d",
                     response.status_code,
                     attempt + 1,
-                    _MAX_ATTEMPTS,
+                    attempts,
                 )
                 time.sleep(2 ** (attempt - 1))
                 continue
@@ -176,7 +254,7 @@ class LlamaCppModel:
             except ValueError as e:
                 raise LlamaCppProtocolError("llama.cpp returned invalid JSON") from e
         response.encoding = "utf-8"
-        result, parts, event = {}, [], []
+        result, parts, reasoning, event = {}, [], [], []
         role, finish_reason = "assistant", None
         for line in response.iter_lines(decode_unicode=True):
             if line.startswith("data:"):
@@ -187,7 +265,14 @@ class LlamaCppModel:
                     if not isinstance(finish_reason, str):
                         raise LlamaCppProtocolError("Stream ended without a finish reason")
                     result["choices"] = [
-                        {"message": {"role": role, "content": "".join(parts)}, "finish_reason": finish_reason}
+                        {
+                            "message": {
+                                "role": role,
+                                "content": "".join(parts),
+                                "reasoning_content": "".join(reasoning),
+                            },
+                            "finish_reason": finish_reason,
+                        }
                     ]
                     return result
                 try:
@@ -209,6 +294,11 @@ class LlamaCppModel:
                         if not isinstance(content, str):
                             raise LlamaCppProtocolError("Stream delta content must be text")
                         parts.append(content)
+                    thought = delta.get("reasoning_content", delta.get("reasoning"))
+                    if thought is not None:
+                        if not isinstance(thought, str):
+                            raise LlamaCppProtocolError("Stream reasoning must be text")
+                        reasoning.append(thought)
                     finish_reason = choice.get("finish_reason") or finish_reason
         raise LlamaCppProtocolError("Chat completion stream ended prematurely")
 
@@ -236,36 +326,82 @@ class LlamaCppModel:
         message = choice["message"]
         if message.get("role", "assistant") != "assistant":
             raise LlamaCppProtocolError("llama.cpp response choices[0].message has a non-assistant role")
-        if "content" not in message or not isinstance(message["content"], str):
+        content = message.get("content")
+        if content is None and isinstance(message.get("reasoning_content", message.get("reasoning")), str):
+            content = ""
+        if not isinstance(content, str):
             raise LlamaCppProtocolError("llama.cpp response choices[0].message is missing text 'content'")
         finish_reason = choice.get("finish_reason")
-        return message["content"], finish_reason if isinstance(finish_reason, str) else None
+        return content, finish_reason if isinstance(finish_reason, str) else None
 
-    def query(self, messages: list[dict[str, str]], *, target: Target = TARGETS["python"], **kwargs) -> dict:
-        payload = (
-            self.config.model_kwargs
-            | kwargs
-            | {
-                "model": self.config.model_name,
-                "messages": self._prepare_messages_for_api(messages),
-                "stream": True,
-            }
-        )
-        with self._request(payload) as response:
+    def complete(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int | None = None,
+        rebuild_cache: bool = False,
+        attempts: int = _MAX_ATTEMPTS,
+        **kwargs,
+    ) -> dict:
+        """One primary-model completion; compaction bypasses action parsing and execution."""
+        payload = self._payload(messages, **kwargs)
+        if max_tokens is not None:
+            key = "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
+            for name in ("max_tokens", "max_completion_tokens", "n_predict"):
+                payload.pop(name, None)
+            payload[key] = max_tokens
+        if rebuild_cache and self.config.token_counter is None:
+            payload["cache_prompt"] = False
+        started = time.perf_counter()
+        with self._request(payload, attempts=attempts) as response:
             response_json = self._read_response(response)
+        elapsed = time.perf_counter() - started
         content, finish_reason = self._assistant_content(response_json)
+        usage, timings = response_json.get("usage") or {}, response_json.get("timings") or {}
+        if not isinstance(usage, dict) or not isinstance(timings, dict):
+            raise LlamaCppProtocolError("Response usage and timings must be objects when present")
+        generated = usage.get("completion_tokens", timings.get("predicted_n"))
         extra = {
             "response": response_json,
-            "usage": response_json.get("usage", {}),
-            "timings": response_json.get("timings", {}),
+            "usage": usage,
+            "timings": timings,
+            "finish_reason": finish_reason,
+            "metrics": {
+                "latency_seconds": elapsed,
+                "prefill_tokens": timings.get("prompt_n"),
+                "prefill_ms": timings.get("prompt_ms"),
+                "decode_tokens_per_second": timings.get("predicted_per_second")
+                or (
+                    generated * 1000 / timings["predicted_ms"]
+                    if isinstance(generated, (int, float))
+                    and isinstance(timings.get("predicted_ms"), (int, float))
+                    and timings["predicted_ms"] > 0
+                    else None
+                ),
+                "effective_tokens_per_second": generated / elapsed
+                if isinstance(generated, (int, float)) and elapsed
+                else None,
+                "output_limit": payload.get("max_completion_tokens", payload.get("max_tokens")),
+            },
             "timestamp": time.time(),
         }
+        return {
+            "role": "assistant",
+            "content": content,
+            "reasoning_content": response_json["choices"][0]["message"].get("reasoning_content", ""),
+            "extra": extra,
+        }
+
+    def query(self, messages: list[dict[str, str]], *, target: Target = TARGETS["python"], **kwargs) -> dict:
+        message = self.complete(messages, **kwargs)
         try:
-            actions = self.parse_actions(content, target=target, finish_reason=finish_reason)
+            message["extra"]["actions"] = self.parse_actions(
+                message["content"], target=target, finish_reason=message["extra"]["finish_reason"]
+            )
         except FormatError as e:
-            e.messages[0]["extra"].update(extra)
+            e.messages[0]["extra"].update(message["extra"], reasoning_content=message["reasoning_content"])
             raise
-        return {"role": "assistant", "content": content, "extra": {"actions": actions, **extra}}
+        return message
 
     def parse_actions(
         self, content: str, *, target: Target = TARGETS["python"], finish_reason: str | None = None

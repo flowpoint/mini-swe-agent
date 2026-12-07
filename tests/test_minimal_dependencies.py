@@ -90,7 +90,7 @@ def test_default_configs_select_deterministic_llamacpp_text_actions(config_name,
     assert model["base_url"] == "http://127.0.0.1:8080/v1"
     assert model["request_timeout"] == 600
     assert model["connect_timeout"] == 10
-    assert model["model_kwargs"] == {"temperature": 0, "max_tokens": 4096}
+    assert model["model_kwargs"] == {"temperature": 0}
     assert config["environment"]["language"] == "python"
     assert model.get("action_regex") is None
     assert agent["step_limit"] == 0

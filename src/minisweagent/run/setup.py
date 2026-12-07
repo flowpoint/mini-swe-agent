@@ -51,29 +51,20 @@ def _test_config(content: str, *, timeout: float) -> None:
         raise SystemExit("mini setup: interpreter test failed")
     model = get_model(config=config["model"])
     agent = DefaultAgent(model, env, **config["agent"])
-    with model.session as session:
-        response = session.post(
-            model._api_url,
-            json=model.config.model_kwargs
-            | {
-                "model": model.config.model_name,
-                "messages": [
-                    {"role": "system", "content": agent._render_template(agent.config.system_template)},
-                    {
-                        "role": "user",
-                        "content": f"Reply only with one fenced {env.target.language} block containing: {env.target.example}",
-                    },
-                ],
-                "stream": True,
-            },
-            timeout=(timeout, model.config.request_timeout),
-            stream=True,
-            allow_redirects=False,
-        )
-        with response:
-            if response.status_code != 200:
-                raise SystemExit(f"mini setup: chat test failed: HTTP {response.status_code}")
-            text, finish_reason = model._assistant_content(model._read_response(response))
+    messages = [
+        {"role": "system", "content": agent._render_template(agent.config.system_template)},
+        {
+            "role": "user",
+            "content": f"Reply only with one fenced {env.target.language} block containing: {env.target.example}",
+        },
+    ]
+    model.config.connect_timeout = timeout
+    with model.session:
+        budget = model.output_budget(model.count_tokens(messages))
+        if budget < 1:
+            raise SystemExit("mini setup: prompt leaves no generation headroom in the configured context")
+        result = model.complete(messages, max_tokens=budget, attempts=1)
+        text, finish_reason = result["content"], result["extra"]["finish_reason"]
     if finish_reason == "length":
         raise SystemExit("mini setup: chat test response was truncated")
     actions = model.parse_actions(text, target=env.target, finish_reason=finish_reason)
@@ -91,6 +82,8 @@ def main(
     api_key_env: str | None = None,
     verify_ssl: bool = True,
     language: str = "python",
+    context_window: int | None = None,
+    token_counter: str | None = None,
 ) -> None:
     path = get_user_config_path()
     if path.exists() and not force:
@@ -122,7 +115,7 @@ def main(
     params = settings.get("params", settings)
     if not isinstance(params, dict):
         raise SystemExit("mini setup: invalid server generation parameters")
-    context = settings.get("n_ctx")
+    context = context_window if context_window is not None else settings.get("n_ctx")
     if context is not None and (type(context) is not int or context < 2):
         raise SystemExit("mini setup: invalid server context size")
     temperature = params.get("temperature", 0)
@@ -131,15 +124,18 @@ def main(
     limits = [params[key] for key in ("max_tokens", "n_predict") if key in params]
     if any(type(value) is not int for value in limits):
         raise SystemExit("mini setup: invalid server output token limit")
-    max_tokens = next((value for value in limits if value > 0), 4096)
-    if context:
-        max_tokens = min(max_tokens, context // 2)
+    max_tokens = next((value for value in limits if value > 0), None)
+    if context is None:
+        raise SystemExit(
+            "mini setup: context capacity unavailable; supply --context-window and an exact --token-counter module:function for hosted APIs"
+        )
     content = Template(
         (builtin_config_dir / "setup.yaml.jinja").read_text(encoding="utf-8"), undefined=StrictUndefined
     ).render(
         base_url=base_url,
         model=model,
         context=context,
+        token_counter=token_counter,
         params=params,
         temperature=temperature,
         max_tokens=max_tokens,
@@ -158,7 +154,7 @@ def main(
         print("verify_ssl: false")
     print(f"context: {context if context else 'not advertised'}")
     print(f"temperature: {temperature} ({'detected' if 'temperature' in params else 'client default'})")
-    print(f"max_tokens: {max_tokens} (client reply limit)")
+    print(f"max_tokens: {max_tokens} (client reply limit)" if max_tokens else "max_tokens: auto (shared token budget)")
     print(f"tested: {language} interpreter, chat completion and action format")
     print(f"wrote: {path}")
 
@@ -173,6 +169,12 @@ def app(argv: list[str] | None = None, *, prog: str = "mini setup") -> int:
         help="Server URL, with or without /v1 (default: %(default)s)",
     )
     parser.add_argument("-m", "--model", help="Model name (default: alphabetically first, ignoring case)")
+    parser.add_argument(
+        "--context-window", type=int, help="Actual server context capacity in tokens (default: detected)"
+    )
+    parser.add_argument(
+        "--token-counter", help="Exact tokenizer hook module:function for APIs without llama.cpp tokenization"
+    )
     parser.add_argument("--language", choices=TARGETS, default="python", help="Action language (default: %(default)s)")
     parser.add_argument(
         "--check-timeout",

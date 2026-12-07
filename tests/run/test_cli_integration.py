@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 import sys
@@ -506,55 +507,36 @@ def test_exit_immediately_flag_with_cli_adapter():
         assert mock_agent.config.confirm_exit is False
 
 
-def test_output_file_is_created(tmp_path):
-    """Test that output trajectory file is created when --output is specified."""
+def test_output_file_is_created(tmp_path: Path):
     output_file = tmp_path / "test_traj.json"
-
-    # Create a temporary config file
     config_file = tmp_path / "test_config.yaml"
-    default_config_path = Path("src/minisweagent/config/default.yaml")
-    config_file.write_text(default_config_path.read_text())
-
-    with (
-        patch("minisweagent.run.mini.get_model") as mock_get_model,
-        patch("minisweagent.agents.prompt_user._multiline_prompt_session.prompt", return_value=""),
-    ):
-        # Setup mocks
-        mock_model = Mock()
-        mock_model.config = Mock()
-        mock_model.config.model_dump.return_value = {}
-        mock_model.serialize.return_value = {
-            "info": {
-                "config": {"model": {}, "model_type": "MockModel"},
-            }
-        }
-        mock_model.get_template_vars.return_value = {}
-        mock_model.format_message.side_effect = lambda **kwargs: dict(**kwargs)
-        # query now returns dict with extra["actions"]
-        mock_model.query.side_effect = [
+    config_file.write_text(
+        json.dumps(
             {
-                "role": "assistant",
-                "content": "```python\nprint('COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT')\nprint('done')\n```",
-                "extra": {"actions": [{"command": "print('COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT')\nprint('done')"}]},
-            },
-        ]
-        # format_observation_messages returns observation messages
-        mock_model.format_observation_messages.return_value = []
-        mock_get_model.return_value = mock_model
-
-        assert (
-            app(
-                [
-                    "--task",
-                    "Test task",
-                    "--model",
-                    "test-model",
-                    "--output",
-                    str(output_file),
-                    "--config",
-                    str(config_file),
-                ],
-            )
-            == 0
+                "agent": {"system_template": "test", "instance_template": "{{task}}"},
+                "model": {
+                    "model_class": "deterministic",
+                    "model_name": "test-model",
+                    "outputs": [
+                        {
+                            "role": "assistant",
+                            "content": "finish",
+                            "extra": {
+                                "actions": [
+                                    {"command": "print('COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT'); print('done')"}
+                                ]
+                            },
+                        }
+                    ],
+                },
+            }
         )
-        assert output_file.exists(), f"Output file {output_file} was not created"
+    )
+    assert (
+        app(["--task", "Test task", "--output", str(output_file), "--config", str(config_file), "--exit-immediately"])
+        == 0
+    )
+    saved = json.loads(output_file.read_text())
+    assert saved["info"]["exit_status"] == "Submitted"
+    assert saved["info"]["submission"] == "done\n"
+    assert saved["active_messages"] == saved["messages"]

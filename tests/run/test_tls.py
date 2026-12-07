@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from minisweagent._vendor import yaml
+from tests.agents.test_compaction import chat_prompt
 from tests.run.test_setup import chat_response, run_cli
 
 
@@ -19,12 +20,19 @@ def self_signed_api():
             self.reply()
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
-            self.reply()
+            self.reply(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
 
-        def reply(self):
-            calls.append((self.command, self.path.split("?")[0]))
-            if self.command == "POST":
+        def reply(self, payload=None):
+            path = self.path.split("?")[0]
+            if path not in {"/apply-template", "/tokenize"}:
+                calls.append((self.command, path))
+            if path == "/apply-template":
+                body = {"prompt": chat_prompt(payload)}
+            elif path == "/tokenize":
+                body = {"tokens": [0, *payload["content"].encode()]}
+            elif path == "/props":
+                body = {"default_generation_settings": {"n_ctx": 16384}}
+            elif self.command == "POST":
                 body = chat_response("```python\nprint('COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT')\n```")
             else:
                 body = {"data": [{"id": "local"}]} if self.path == "/v1/models" else {}

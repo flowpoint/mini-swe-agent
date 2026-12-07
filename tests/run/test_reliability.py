@@ -36,10 +36,26 @@ def streaming_api():
 
         def reply(self, payload):
             auth = self.headers.get("Authorization")
-            calls.append((self.command, self.path, auth, payload))
+            path = self.path.partition("?")[0]
+            context_path = path in {"/props", "/apply-template", "/tokenize"}
+            if not context_path:
+                calls.append((self.command, self.path, auth, payload))
             if state["token"] and auth != f"Bearer {state['token']}":
                 self.send_response(401)
                 self.end_headers()
+                return
+            if context_path:
+                body = (
+                    {"default_generation_settings": {"n_ctx": 16384}}
+                    if path == "/props"
+                    else {"prompt": chat_prompt(payload)}
+                    if path == "/apply-template"
+                    else {"tokens": [0, *payload["content"].encode()]}
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
                 return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream" if payload else "application/json")
@@ -54,6 +70,12 @@ def streaming_api():
                 if state["mode"] == "stall":
                     release.wait(5)
                     return
+                if reasoning := state.get("reasoning"):
+                    self.wfile.write(
+                        (
+                            "data: " + json.dumps({"choices": [{"delta": {"reasoning_content": reasoning}}]}) + "\n\n"
+                        ).encode()
+                    )
                 for fragment in [state["content"][i : i + 10] for i in range(0, len(state["content"]), 10)]:
                     time.sleep(state["delay"])
                     self.wfile.write(
@@ -76,6 +98,9 @@ def streaming_api():
         release.set()
         server.shutdown()
         thread.join()
+
+
+from tests.agents.test_compaction import chat_prompt
 
 
 def test_setup_and_run_use_auth_and_keep_slow_active_streams_alive(tmp_path: Path, streaming_api):
@@ -209,11 +234,11 @@ def test_batch_limits_and_cli_overrides_save_complete_trajectories(
                     "system_template": "test",
                     "instance_template": "{{task}}",
                     **({"step_limit": limit} if limit is not None else {}),
-                    "max_context_chars": 250,
                 },
                 "model": {
                     "model_class": "deterministic",
                     "model_name": "deterministic",
+                    "context_window": 250 if status == "ContextLimitExceeded" else 1000000,
                     "outputs": [
                         make_output("test", [{"command": "pass"}]),
                         make_output("done", [{"command": "print('COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT')"}]),
@@ -282,3 +307,15 @@ def test_batch_interrupt_saves_history_and_stops_command_group(tmp_path: Path):
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=5)
+
+
+def test_reasoning_is_preserved_separately_and_never_parsed_as_an_action(streaming_api):
+    url, state, calls = streaming_api
+    state["reasoning"] = "Consider a failed option: ```python\nraise RuntimeError('not an action')\n```"
+    model = LlamaCppModel(base_url=url)
+    with model.session:
+        message = model.query([{"role": "user", "content": "finish"}])
+    assert message["reasoning_content"] == state["reasoning"]
+    assert len(message["extra"]["actions"]) == 1
+    assert "COMPLETE_TASK" in message["extra"]["actions"][0]["command"]
+    assert len(calls) == 1

@@ -36,7 +36,7 @@ def test_cli_retrieval_prompt_actions_and_history(
     config.write_text(
         json.dumps(
             {
-                "model": {"base_url": f"{url}/v1", "model_name": "test:model"},
+                "model": {"base_url": f"{url}/v1", "model_name": "test:model", "context_window": 16384},
                 "environment": {
                     "cwd": str(workspace),
                     "language": language,

@@ -8,6 +8,13 @@ model:
   model_class: llamacpp
   base_url: {{ base_url | tojson }}
   model_name: {{ model | tojson }}
+  context_window: {{ context }}  # Shared prompt + reasoning + output capacity, in tokens.
+  # context_margin: 128  # Reserved for token-boundary differences and server overhead.
+{% if token_counter %}
+  token_counter: {{ token_counter | tojson }}
+{% else %}
+  # token_counter: my_tokenizer:count  # Optional exact count(payload) hook; default: llama.cpp template/tokenizer APIs.
+{% endif %}
   verify_ssl: {{ verify_ssl | tojson }}  # TLS certificate/hostname checks; false accepts invalid certificates.
 {% if api_key_env %}
   api_key_env: {{ api_key_env | tojson }}  # Read the bearer token from this environment variable.
@@ -20,8 +27,11 @@ model:
   model_kwargs:
     # Server temperature when advertised; otherwise the deterministic client default.
     temperature: {{ temperature | tojson }}
-    # Reply token budget; capped at half the advertised context to leave prompt space.
-    max_tokens: {{ max_tokens }}
+{% if max_tokens %}
+    max_tokens: {{ max_tokens }}  # Detected server ceiling for actions; compaction uses its separately calculated output budget.
+{% else %}
+    # max_tokens: 16384  # Optional action reply ceiling; automatic budgets reserve room for the next compaction.
+{% endif %}
     # Optional sampling overrides; examples use server defaults when advertised.
     # top_p: {{ params.get('top_p', 1.0) | tojson }}  # Keep tokens within this cumulative probability.
     # top_k: {{ params.get('top_k', 40) | tojson }}   # llama.cpp: restrict sampling to this many tokens.
@@ -35,7 +45,8 @@ model:
 #   confirm_exit: true  # Ask for another task when the model finishes.
 #   code_theme: ansi_dark  # Code colors: ansi_dark, ansi_light, or a Pygments theme name.
 #   step_limit: 0  # Maximum model calls per run; 0 means unlimited. Override with --step-limit N.
-#   max_context_chars: 65536  # Text budget, not tokens; retain task, corrections and recent turns. Override compact() to customize.
+#   compaction_trigger: 0.75  # Compress all active history in one synchronous primary-model request near this utilization.
+#   compaction_target: 0.25  # Target total utilization, including unchanged system instructions and tool definitions.
 #   max_consecutive_format_errors: 3  # Stop after repeated malformed actions.
 
 environment:  # Actions run locally unless the Podman sandbox is enabled.

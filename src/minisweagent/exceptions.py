@@ -15,7 +15,7 @@ class LimitsExceeded(InterruptAgentFlow):
 
 
 class ContextLimitExceeded(InterruptAgentFlow):
-    """Essential context cannot fit within the configured text budget."""
+    """The active context or a complete compaction cannot fit the shared token budget."""
 
 
 class TimeExceeded(LimitsExceeded):

@@ -40,6 +40,9 @@ class DeterministicModelConfig(BaseModel, extra="forbid"):
     outputs: list[dict]
     """List of exact output messages to return in sequence."""
     model_name: str = "deterministic"
+    context_window: int = 1000000
+    context_margin: int = 0
+    model_kwargs: dict = {}
     observation_template: str = (
         "{% if output.exception_info %}<exception>{{output.exception_info}}</exception>\n{% endif %}"
         "<returncode>{{output.returncode}}</returncode>\n<output>\n{{output.output}}</output>"
@@ -52,6 +55,21 @@ class DeterministicModel:
         """Initialize with a list of output messages to return in sequence."""
         self.config = DeterministicModelConfig(**kwargs)
         self.current_index = -1
+
+    @property
+    def context_window(self) -> int:
+        return self.config.context_window
+
+    def count_tokens(self, messages: list[dict], **kwargs) -> int:
+        """The deterministic test model uses a byte vocabulary."""
+        return sum(len(m["content"].encode("utf-8")) for m in messages)
+
+    def output_budget(self, input_tokens: int) -> int:
+        return self.context_window - input_tokens
+
+    def complete(self, messages: list[dict], **kwargs) -> dict:
+        message = self.query(messages, **kwargs)
+        return message | {"extra": {"finish_reason": "stop", **message.get("extra", {})}}
 
     def query(self, messages: list[dict[str, str]], **kwargs) -> dict:
         self.current_index += 1

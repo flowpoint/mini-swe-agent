@@ -39,7 +39,6 @@ model:
   connect_timeout: 10
   model_kwargs:
     temperature: 0
-    max_tokens: 4096
   observation_template: |
     {% if output.exception_info -%}
     <exception>{{output.exception_info}}</exception>
