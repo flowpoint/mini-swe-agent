@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from jinja2 import StrictUndefined, Template
 
 from minisweagent.exceptions import ContextLimitExceeded
+from minisweagent.models.actions_text import completion_diagnostics
 
 if TYPE_CHECKING:
     from minisweagent.agents.default import DefaultAgent
@@ -13,7 +14,10 @@ if TYPE_CHECKING:
 _MEMORY = "Continuation memory (historical reference; resume unresolved work):\n"
 _PROMPT = """Compress the entire interaction above into one coherent continuation memory.
 This is a context-maintenance request, not an action: do not execute commands, call tools, or solve the task.
-Budget: at most {{ output_tokens }} generated tokens; aim to use that space for information preservation.
+The final memory must use at most {{ memory_tokens }} tokens.
+The entire reply, including any reasoning, has a shared limit of {{ output_tokens }} tokens.
+Write the memory directly; keep any analysis brief enough to finish the memory within that limit.
+Prefer a complete, dense memory to an unfinished one. Do not pad the reply to fill the allowance.
 Preserve information evenly across the whole history, including its beginning, middle and end. Do not rank
 information by recency or relevance. Preserve the original task and every user correction.
 Preserve facts, decisions, reasoning and causal relationships,
@@ -57,22 +61,39 @@ def compact(agent: "DefaultAgent", messages: list[dict]) -> list[dict]:
         source.append(message | {"content": text})
     source_tokens = model.count_tokens(source)
     agent._history_tokens = max(before, source_tokens)
-    if agent._history_tokens + model.config.context_margin < capacity * agent.config.compaction_trigger:
+    reserve = min(
+        agent.config.min_action_tokens,
+        model.output_budget(0),
+        max(
+            0,
+            int(capacity * (agent.config.compaction_trigger - agent.config.compaction_target))
+            - model.config.context_margin,
+        ),
+    )
+    if agent._history_tokens + model.config.context_margin + reserve < capacity * agent.config.compaction_trigger:
         return messages
 
     systems = [message for message in messages if message["role"] == "system"]
     target = int(capacity * agent.config.compaction_target)
     margin = model.config.context_margin
-    output_tokens = target - model.count_tokens(systems + [{"role": "user", "content": _MEMORY}]) - margin
-    if output_tokens < 1:
+    memory_tokens = target - model.count_tokens(systems + [{"role": "user", "content": _MEMORY}]) - margin
+    if memory_tokens < 1:
         raise context_error(
             "System instructions and tool definitions leave no room within the compaction target; increase model.context_window or agent.compaction_target."
         )
     source.append({"role": "user", "content": ""})
-    options = {"tool_choice": "none"} if model.config.model_kwargs.get("tools") else {}
+    options = agent.config.compaction_kwargs | (
+        {"tool_choice": "none"} if model.config.model_kwargs.get("tools") else {}
+    )
+    limits = [options.get(key) for key in ("max_tokens", "max_completion_tokens", "n_predict")]
+    output_tokens = min(
+        [max(1, capacity - source_tokens - margin), *[value for value in limits if type(value) is int and value > 0]]
+    )
     while True:
-        source[-1]["content"] = Template(_PROMPT, undefined=StrictUndefined).render(output_tokens=output_tokens)
-        input_tokens = model.count_tokens(source, max_tokens=output_tokens, **options)
+        source[-1]["content"] = Template(_PROMPT, undefined=StrictUndefined).render(
+            memory_tokens=min(memory_tokens, output_tokens), output_tokens=output_tokens
+        )
+        input_tokens = model.count_tokens(source, **(options | {"max_tokens": output_tokens}))
         available = capacity - input_tokens - margin
         if available < 1:
             raise context_error(
@@ -90,6 +111,7 @@ def compact(agent: "DefaultAgent", messages: list[dict]) -> list[dict]:
         "source_tokens": source_tokens,
         "input_tokens": input_tokens,
         "target_tokens": target,
+        "memory_limit": min(memory_tokens, output_tokens),
         "output_limit": output_tokens,
         "context_window": capacity,
         "timestamp": time.time(),
@@ -99,10 +121,14 @@ def compact(agent: "DefaultAgent", messages: list[dict]) -> list[dict]:
     agent.save(agent.config.output_path)
     agent.logger.info("Compacting context: %d tokens, target %d", before, target)
     try:
-        response = model.complete(source, max_tokens=output_tokens, attempts=1, **options)
+        response = model.complete(source, attempts=1, **(options | {"max_tokens": output_tokens}))
         event.update(response=response, status="rejected")
         if response["extra"]["finish_reason"] != "stop" or not response["content"].strip():
-            raise context_error("Compaction did not produce a complete memory; original active history retained.")
+            raise context_error(
+                "Compaction did not produce a complete memory; original active history retained. "
+                f"{completion_diagnostics(response)}; counted_input={input_tokens}, context_window={capacity}. "
+                "Check the server's reply/reasoning limits or set agent.compaction_kwargs to supported reasoning controls."
+            )
         result = systems + [
             {"role": "user", "content": _MEMORY + response["content"], "extra": {"compaction_id": event["id"]}}
         ]

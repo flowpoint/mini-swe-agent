@@ -37,6 +37,10 @@ class AgentConfig(BaseModel, extra="forbid"):
     """Maximum number of model calls; 0 means unlimited."""
     compaction_trigger: float = Field(default=0.75, gt=0, lt=1)
     compaction_target: float = Field(default=0.25, gt=0, lt=1)
+    min_action_tokens: int = Field(default=1024, ge=1)
+    """Compact early when less generation room remains; bounded by the reply ceiling and context capacity."""
+    compaction_kwargs: dict = Field(default_factory=dict)
+    """Primary-model API overrides for compaction only, e.g. server-supported reasoning controls."""
 
     wall_time_limit_seconds: int = 0
     """Stop agent after this many seconds of wall-clock time. 0 means no limit."""

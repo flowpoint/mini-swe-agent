@@ -8,7 +8,7 @@ import pytest
 
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.environments.local import LocalEnvironment
-from minisweagent.exceptions import ContextLimitExceeded, LimitsExceeded
+from minisweagent.exceptions import ContextLimitExceeded, FormatError, LimitsExceeded
 from minisweagent.models.llamacpp_model import LlamaCppError, LlamaCppHTTPError, LlamaCppModel, LlamaCppProtocolError
 from minisweagent.models.test_models import DeterministicModel, make_output
 
@@ -65,8 +65,13 @@ def context_api():
                     self.reply({"error": "generation unavailable"}, status=503)
                     return
                 content, reason, finish = state["responses"].pop(0)
+                cap = payload.get("max_completion_tokens", payload.get("max_tokens"))
                 if reason == "fill generation budget":
-                    reason = "x" * (payload["max_tokens"] - len(content.encode()))
+                    reason = "x" * (cap - len(content.encode()))
+                if state.get("enforce_cap") and len((reason + content).encode()) > cap:
+                    reason = reason.encode()[:cap].decode(errors="ignore")
+                    content = content.encode()[: max(0, cap - len(reason.encode()))].decode(errors="ignore")
+                    finish = "length"
                 self.reply(
                     {
                         "choices": [
@@ -78,6 +83,7 @@ def context_api():
                         "usage": {
                             "prompt_tokens": len(state["template"](payload).encode()) + 1,
                             "completion_tokens": len((content + reason).encode()),
+                            "completion_tokens_details": {"reasoning_tokens": len(reason.encode())},
                         },
                         "timings": {
                             "prompt_n": len(state["template"](payload).encode()) + 1,
@@ -183,6 +189,121 @@ def test_global_compaction_and_resume_preserve_history_tools_and_metrics(tmp_pat
     assert len(agent.compact(agent.active_messages)) == 3
     assert len(inference_calls(state)) == 2
     assert agent.execute_actions(message)[0]["extra"]["raw_output"] == "resumed\n"
+
+
+@pytest.mark.parametrize(("ceiling", "minimum"), [(8192, 1024), (512, 512)])
+def test_compaction_precedes_a_starved_action_budget(tmp_path: Path, context_api, ceiling, minimum):
+    model, state = context_api
+    model.config.model_kwargs = {"max_tokens": ceiling}
+    agent = new_agent(tmp_path, model)
+    agent.messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "evidence " * 1300}]
+    state.update(
+        enforce_cap=True,
+        responses=[
+            ("Task and evidence retained; next step pending.", "", "stop"),
+            ("```python\nprint('ready')\n```", "reason " * 50, "stop"),
+        ],
+    )
+    agent.query()
+    assert len(agent.compactions) == 1
+    assert agent.compactions[0]["source_tokens"] + 128 < state["context"] * agent.config.compaction_trigger
+    compaction, resumed = inference_calls(state)
+    assert "evidence " * 1300 in compaction["messages"][1]["content"]
+    assert minimum <= resumed["max_tokens"] <= ceiling
+    assert agent.messages[-1]["extra"]["actions"] == [{"command": "print('ready')"}]
+
+
+def test_compaction_generation_budget_is_separate_from_memory_size(tmp_path: Path, context_api):
+    model, state = context_api
+    model.config.model_kwargs = {"max_tokens": 256}
+    agent = new_agent(tmp_path, model)
+    agent.messages = [{"role": "system", "content": "rule " * 640}, {"role": "user", "content": "fact " * 1800}]
+    original = copy.deepcopy(agent.messages)
+    state.update(
+        enforce_cap=True,
+        responses=[
+            ("Facts and pending work retained.", "analysis " * 120, "stop"),
+            ("```python\npass\n```", "", "stop"),
+        ],
+    )
+    agent.query()
+    event = agent.compactions[0]
+    assert event["output_limit"] > event["response"]["extra"]["usage"]["completion_tokens"] > event["memory_limit"]
+    assert event["after_tokens"] <= event["target_tokens"]
+    assert event["status"] == "accepted" and len(inference_calls(state)) == 2
+    assert agent.messages[:2] == original
+    compaction, resumed = inference_calls(state)
+    assert compaction["max_tokens"] == event["output_limit"] and resumed["max_tokens"] == 256
+    assert compaction["messages"][0] == resumed["messages"][0] == original[0]
+    assert "including any reasoning" in compaction["messages"][-1]["content"]
+    assert agent.messages[-1]["extra"]["actions"] == [{"command": "pass"}]
+
+
+def test_compaction_sampling_overrides_are_counted_and_do_not_change_actions(tmp_path: Path, context_api):
+    model, state = context_api
+    model.config.model_kwargs = {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_effort": "high"}
+    overrides = {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none", "max_tokens": 1000}
+    agent = new_agent(tmp_path, model, compaction_kwargs=overrides)
+    agent.messages = history()
+    state["responses"] = [
+        ("Facts, failed fix A, and pending fix B retained.", "", "stop"),
+        ("```python\npass\n```", "", "stop"),
+    ]
+    agent.query()
+    compaction, resumed = inference_calls(state)
+    assert all(compaction[key] == value for key, value in overrides.items())
+    assert resumed["chat_template_kwargs"] == {"enable_thinking": True} and resumed["reasoning_effort"] == "high"
+    assert agent.config.compaction_kwargs == overrides and model.config.model_kwargs["reasoning_effort"] == "high"
+    for index, (path, payload) in enumerate(state["calls"]):
+        if path == "/v1/chat/completions":
+            assert state["calls"][index - 1] == ("/v1/chat/completions/input_tokens", payload)
+
+
+def test_length_errors_expose_reasoning_usage_and_preserve_alias(tmp_path: Path, context_api):
+    model, state = context_api
+    state["routes"]["/v1/chat/completions"] = (
+        200,
+        {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": None, "reasoning": "still thinking"},
+                    "finish_reason": "length",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 13,
+                "completion_tokens_details": {"reasoning_tokens": 13},
+            },
+        },
+    )
+    with pytest.raises(FormatError) as error:
+        model.query([{"role": "user", "content": "test"}], max_tokens=32)
+    assert error.value.messages[0]["extra"]["reasoning_content"] == "still thinking"
+    for detail in (
+        "finish_reason=length",
+        "output_limit=32",
+        "completion_tokens=13",
+        "reasoning_tokens=13",
+        "text_chars=0",
+    ):
+        assert detail in error.value.messages[0]["content"]
+    agent = new_agent(tmp_path, model)
+    agent.messages = history()
+    with pytest.raises(ContextLimitExceeded) as error:
+        agent.query()
+    for detail in (
+        "finish_reason=length",
+        "completion_tokens=13",
+        "reasoning_tokens=13",
+        "counted_input=",
+        "context_window=16384",
+    ):
+        assert detail in error.value.messages[0]["content"]
+    saved = json.loads(agent.config.output_path.read_text())
+    assert saved["compactions"][0]["response"]["reasoning_content"] == "still thinking"
+    assert saved["compactions"][0]["status"] == "rejected" and saved["messages"] == history()
+    assert len(inference_calls(state)) == 2
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,21 @@ from jinja2 import StrictUndefined, Template
 from minisweagent.exceptions import FormatError
 
 
+def completion_diagnostics(message: dict) -> str:
+    extra = message.get("extra", {})
+    usage = extra.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
+    values = {
+        "finish_reason": extra.get("finish_reason"),
+        "output_limit": (extra.get("metrics") or {}).get("output_limit"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "reasoning_tokens": details.get("reasoning_tokens") if isinstance(details, dict) else None,
+        "text_chars": len(message.get("content") or ""),
+        "reasoning_chars": len(message.get("reasoning_content") or ""),
+    }
+    return ", ".join(f"{key}={value}" for key, value in values.items() if value is not None)
+
+
 def parse_regex_actions(
     content: str, *, action_regex: str, format_error_template: str, template_kwargs: dict | None = None
 ) -> list[dict]:

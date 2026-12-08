@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from minisweagent.environments.targets import TARGETS, Target
 from minisweagent.exceptions import FormatError
-from minisweagent.models.actions_text import format_observation_messages, parse_regex_actions
+from minisweagent.models.actions_text import completion_diagnostics, format_observation_messages, parse_regex_actions
 
 logger = logging.getLogger("llamacpp_model")
 
@@ -374,6 +374,10 @@ class LlamaCppModel:
             response_json = self._read_response(response)
         elapsed = time.perf_counter() - started
         content, finish_reason = self._assistant_content(response_json)
+        reply = response_json["choices"][0]["message"]
+        reasoning = reply.get("reasoning_content", reply.get("reasoning")) or ""
+        if not isinstance(reasoning, str):
+            raise LlamaCppProtocolError("Response reasoning must be text when present")
         usage, timings = response_json.get("usage") or {}, response_json.get("timings") or {}
         if not isinstance(usage, dict) or not isinstance(timings, dict):
             raise LlamaCppProtocolError("Response usage and timings must be objects when present")
@@ -405,7 +409,7 @@ class LlamaCppModel:
         return {
             "role": "assistant",
             "content": content,
-            "reasoning_content": response_json["choices"][0]["message"].get("reasoning_content", ""),
+            "reasoning_content": reasoning,
             "extra": extra,
         }
 
@@ -417,6 +421,10 @@ class LlamaCppModel:
             )
         except FormatError as e:
             e.messages[0]["extra"].update(message["extra"], reasoning_content=message["reasoning_content"])
+            if message["extra"]["finish_reason"] == "length":
+                e.messages[0]["content"] += (
+                    f"\n{completion_diagnostics(message)}. Reply limits include reasoning and text."
+                )
             raise
         return message
 

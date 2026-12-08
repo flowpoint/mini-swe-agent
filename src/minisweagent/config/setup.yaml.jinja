@@ -47,6 +47,9 @@ model:
 #   step_limit: 0  # Maximum model calls per run; 0 means unlimited. Override with --step-limit N.
 #   compaction_trigger: 0.75  # Compress all active history in one synchronous primary-model request near this utilization.
 #   compaction_target: 0.25  # Target total utilization, including unchanged system instructions and tool definitions.
+#   min_action_tokens: 1024  # Compact before action headroom falls below this; bounded by reply/context limits.
+#   compaction_kwargs: {}  # Optional API sampling/reasoning overrides for compaction only; total reply uses available context.
+#   # Example if your Qwen server supports it: compaction_kwargs: {chat_template_kwargs: {enable_thinking: false}}
 #   max_consecutive_format_errors: 3  # Stop after repeated malformed actions.
 
 environment:  # Actions run locally unless the Podman sandbox is enabled.
