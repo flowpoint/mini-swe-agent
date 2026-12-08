@@ -43,8 +43,8 @@ class PodmanEnvironmentConfig(LocalEnvironmentConfig):
 def _socket_profile(profile: dict) -> dict:
     if profile.get("defaultAction") != "SCMP_ACT_ERRNO":
         raise SandboxError("Podman must provide a default-deny seccomp profile")
-    # Pathname Unix sockets bypass network namespaces; io_uring/socketcall can bypass socket filters.
-    blocked = {"socket", "socketcall", "io_uring_setup", "io_uring_enter", "io_uring_register"}
+    # Datagram socketpairs can reconnect to pathname Unix sockets across network namespaces.
+    blocked = {"socket", "socketpair", "socketcall", "io_uring_setup", "io_uring_enter", "io_uring_register"}
     return profile | {
         "syscalls": [
             rule | {"names": names}

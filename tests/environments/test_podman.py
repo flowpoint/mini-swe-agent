@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import threading
+from ctypes.util import find_library
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -92,13 +93,14 @@ def test_network_declarations_and_socket_bypass_policy():
         "defaultAction": "SCMP_ACT_ERRNO",
         "architectures": ["SCMP_ARCH_X86_64"],
         "syscalls": [
-            {"names": ["read", "write", "socket", "socketcall"], "action": "SCMP_ACT_ALLOW"},
+            {"names": ["read", "write", "socket", "socketpair", "socketcall"], "action": "SCMP_ACT_ALLOW"},
             {"names": ["io_uring_setup", "io_uring_enter", "io_uring_register"], "action": "SCMP_ACT_ALLOW"},
-            {"names": ["socket"], "action": "SCMP_ACT_ALLOW", "includes": {"caps": ["CAP_AUDIT_WRITE"]}},
+            {"names": ["socket", "socketpair"], "action": "SCMP_ACT_ALLOW", "includes": {"caps": ["CAP_AUDIT_WRITE"]}},
         ],
     }
     profile = _socket_profile(original)
     assert "socketcall" in original["syscalls"][0]["names"]
+    assert "socketpair" in original["syscalls"][0]["names"]
     assert profile["architectures"] == original["architectures"]
     assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
     assert profile["syscalls"][0] == {"names": ["read", "write"], "action": "SCMP_ACT_ALLOW"}
@@ -112,6 +114,56 @@ def test_network_declarations_and_socket_bypass_policy():
     ]
     with pytest.raises(SandboxError, match="default-deny"):
         _socket_profile(original | {"defaultAction": "SCMP_ACT_ALLOW"})
+
+
+def test_socketpair_is_denied_by_kernel(tmp_path: Path):
+    if sys.platform != "linux" or not (library := find_library("seccomp")):
+        pytest.skip("Linux libseccomp is required for the kernel filter test")
+    result = _python(
+        r"""
+import ctypes, errno, os, socket, sys
+from minisweagent.environments.podman import _socket_profile
+class Arg(ctypes.Structure):
+    _fields_ = [('arg', ctypes.c_uint), ('op', ctypes.c_int), ('a', ctypes.c_uint64), ('b', ctypes.c_uint64)]
+lib = ctypes.CDLL(sys.argv[1])
+lib.seccomp_init.argtypes, lib.seccomp_init.restype = [ctypes.c_uint32], ctypes.c_void_p
+lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+lib.seccomp_rule_add_array.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(Arg)]
+lib.seccomp_load.argtypes = [ctypes.c_void_p]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.socketpair.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+libc.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+fds = (ctypes.c_int * 2)()
+ctx = lib.seccomp_init(0x50000 | errno.EPERM)
+assert ctx
+profile = _socket_profile({'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': [{
+    'names': ['read', 'write', 'close', 'exit', 'exit_group', 'futex', 'rt_sigreturn',
+              'brk', 'mmap', 'munmap', 'mprotect', 'pipe2', 'socket', 'socketpair'],
+    'action': 'SCMP_ACT_ALLOW',
+}]})
+for rule in profile['syscalls']:
+    args = [Arg(arg['index'], 4, arg['value'], 0) for arg in rule.get('args', [])]
+    for name in rule['names']:
+        assert lib.seccomp_rule_add_array(ctx, 0x7fff0000, lib.seccomp_syscall_resolve_name(name.encode()), len(args), (Arg * len(args))(*args)) == 0
+assert lib.seccomp_load(ctx) == 0
+for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
+    assert libc.socketpair(socket.AF_UNIX, kind, 0, fds) == -1 and ctypes.get_errno() == errno.EPERM
+assert libc.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0) == -1 and ctypes.get_errno() == errno.EPERM
+for family in (socket.AF_INET, socket.AF_INET6):
+    fd = libc.socket(family, socket.SOCK_STREAM, 0)
+    assert fd >= 0
+    os.close(fd)
+read_fd, write_fd = os.pipe()
+os.write(write_fd, b'ok')
+assert os.read(read_fd, 2) == b'ok'
+os.write(1, b'socketpair denied; IP sockets and pipes work\n')
+os._exit(0)
+""",
+        tmp_path,
+        library,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "socketpair denied; IP sockets and pipes work\n"
 
 
 @pytest.fixture
@@ -163,7 +215,7 @@ def test_offline_files_processes_and_socket_isolation(sandbox, network_server, t
         result = sandbox.execute(
             {
                 "command": f"""
-import os, socket
+import errno, os, socket
 from pathlib import Path
 assert Path.cwd() == Path('/workspace')
 assert not Path({str(tmp_path / "private")!r}).exists()
@@ -181,8 +233,8 @@ for family, address in [(socket.AF_INET, ({host!r}, {port})), (socket.AF_INET6, 
                 raise AssertionError('network was reachable')
 try:
     socket.socket(socket.AF_UNIX).connect('/workspace/host.sock')
-except PermissionError:
-    pass
+except OSError as error:
+    assert error.errno in (errno.EPERM, errno.ENOSYS)
 else:
     raise AssertionError('host Unix socket reachable')
 try:
@@ -219,6 +271,51 @@ print('isolated')
         sandbox.execute({"command": "print('escaped')"}, cwd=str(tmp_path))
     with pytest.raises(SandboxError, match="outside the writable workspace"):
         sandbox.check_output_path(sandbox.workspace / "trajectory.json")
+
+
+def test_socketpair_block_preserves_workspace_mounts_and_pipes(sandbox):
+    (sandbox.workspace / "input.txt").write_text("mounted input")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+        listener.bind(str(sandbox.workspace / "host-dgram.sock"))
+        listener.setblocking(False)
+        result = sandbox.execute(
+            {
+                "command": """
+import errno, os, socket, subprocess, sys
+from pathlib import Path
+assert Path('/workspace/host-dgram.sock').is_socket()
+assert Path('input.txt').read_text() == 'mounted input'
+for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
+    try:
+        left, right = socket.socketpair(socket.AF_UNIX, kind)
+    except OSError as error:
+        assert error.errno in (errno.EPERM, errno.ENOSYS)
+    else:
+        with left, right:
+            if kind == socket.SOCK_DGRAM:
+                left.connect('/workspace/host-dgram.sock')
+                left.send(b'sandbox bypass')
+        raise AssertionError('socketpair allowed')
+read_fd, write_fd = os.pipe()
+os.write(write_fd, b'pipe works')
+os.close(write_fd)
+assert os.read(read_fd, 64) == b'pipe works'
+os.close(read_fd)
+child = subprocess.run([sys.executable, '-c', "from pathlib import Path; Path('output.txt').write_text('child output'); print('child ok')"], capture_output=True, text=True, check=True)
+assert child.stdout == 'child ok\\n'
+print('mounts, files and subprocess pipes work')
+"""
+            }
+        )
+        assert result["returncode"] == 0, result
+        assert result["output"] == "mounts, files and subprocess pipes work\n"
+        with pytest.raises(BlockingIOError):
+            listener.recv(128)
+    assert (sandbox.workspace / "output.txt").read_text() == "child output"
+    assert (
+        sandbox.execute({"command": "from pathlib import Path; print(Path('output.txt').read_text())"})["output"]
+        == "child output\n"
+    )
 
 
 def test_denials_never_execute_even_with_yolo_and_audit_bypasses(tmp_path: Path, podman_image: str):
