@@ -54,9 +54,11 @@ def model_api(request):
 
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if (self.path.endswith("/apply-template") or self.path.endswith("/tokenize")) and self.path not in routes:
+            if self.path.endswith(("/input_tokens", "/apply-template", "/tokenize")) and self.path not in routes:
                 body = (
-                    {"prompt": chat_prompt(payload)}
+                    {"input_tokens": count_payload(payload)}
+                    if self.path.endswith("/input_tokens")
+                    else {"prompt": chat_prompt(payload)}
                     if self.path.endswith("/apply-template")
                     else {"tokens": [0, *payload["content"].encode()]}
                 )
@@ -161,6 +163,19 @@ def test_setup_detects_settings_and_default_run_uses_them(tmp_path: Path, model_
     trajectory = tmp_path / "data/mini-swe-agent/trajectories/latest.traj.json"
     assert json.loads(trajectory.read_text())["info"]["exit_status"] == "Submitted"
     assert json.loads(trajectory.read_text())["info"]["config"]["agent"]["audit_timeout"] == 0
+
+
+def test_setup_recounts_final_cap_with_prefixed_native_route(tmp_path: Path, model_api):
+    url, routes, calls = model_api
+    route = "/llama/v1/chat/completions/input_tokens"
+    routes[route] = (200, {"input_tokens": 1700})
+    result = run_cli(tmp_path, "setup", "--base-url", f"{url}/v1")
+    assert result.returncode == 0, result.stderr
+    counted = [payload for method, path, payload in calls if path == route]
+    assert [payload["max_tokens"] for payload in counted] == [16384 - 128, 16384 - 128 - 1700]
+    assert counted[-1] == calls[-1][2]
+    assert calls[-1][0:2] == ("POST", "/llama/v1/chat/completions")
+    assert (tmp_path / "config/mini-swe-agent/mini.yaml").is_file()
 
 
 def test_setup_generic_api_and_explicit_model(tmp_path: Path, model_api):
@@ -523,6 +538,7 @@ def test_invalid_check_timeout_fails_before_launch(tmp_path: Path, command: str,
 def test_hosted_setup_requires_and_tests_an_exact_tokenizer_hook(tmp_path: Path, model_api):
     url, routes, calls = model_api
     routes["/llama/props"] = (404, {})
+    routes["/llama/v1/chat/completions/input_tokens"] = (404, {})
     routes["/llama/apply-template"] = (404, {})
     config = tmp_path / "config/mini-swe-agent/mini.yaml"
     result = run_cli(tmp_path, "setup", "--base-url", url, "--context-window", "16384")

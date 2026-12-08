@@ -72,7 +72,7 @@ def compact(agent: "DefaultAgent", messages: list[dict]) -> list[dict]:
     options = {"tool_choice": "none"} if model.config.model_kwargs.get("tools") else {}
     while True:
         source[-1]["content"] = Template(_PROMPT, undefined=StrictUndefined).render(output_tokens=output_tokens)
-        input_tokens = model.count_tokens(source, **options)
+        input_tokens = model.count_tokens(source, max_tokens=output_tokens, **options)
         available = capacity - input_tokens - margin
         if available < 1:
             raise context_error(

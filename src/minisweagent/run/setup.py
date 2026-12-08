@@ -60,7 +60,12 @@ def _test_config(content: str, *, timeout: float) -> None:
     ]
     model.config.connect_timeout = timeout
     with model.session:
-        budget = model.output_budget(model.count_tokens(messages))
+        budget = model.output_budget(0)
+        while budget > 0:
+            available = model.output_budget(model.count_tokens(messages, max_tokens=budget))
+            if budget <= available:
+                break
+            budget = available
         if budget < 1:
             raise SystemExit("mini setup: prompt leaves no generation headroom in the configured context")
         result = model.complete(messages, max_tokens=budget, attempts=1)

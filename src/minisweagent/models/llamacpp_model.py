@@ -103,7 +103,9 @@ class LlamaCppModel:
             self.config.context_window = size
         return self.config.context_window
 
-    def _context_request(self, path: str, payload: dict | None = None, **params) -> dict:
+    def _context_request(
+        self, path: str, payload: dict | None = None, *, optional: bool = False, **params
+    ) -> dict | None:
         url = f"{self._api_url.removesuffix('/v1/chat/completions')}/{path}"
         with self.session.request(
             "GET" if payload is None else "POST",
@@ -114,9 +116,12 @@ class LlamaCppModel:
             allow_redirects=False,
         ) as response:
             if response.status_code in {404, 405, 501}:
+                if optional:
+                    return None
                 raise LlamaCppError(
                     f"Endpoint /{path} unavailable: exact context budgeting requires llama.cpp's /props, "
-                    "/apply-template and /tokenize, or model.context_window plus a model.token_counter hook"
+                    "/v1/chat/completions/input_tokens or /apply-template tokenization, "
+                    "or model.context_window plus a model.token_counter hook"
                 )
             if response.status_code != 200:
                 raise self._http_error(response)
@@ -125,8 +130,10 @@ class LlamaCppModel:
             raise LlamaCppProtocolError(f"/{path} must return a JSON object")
         return data
 
-    def _payload(self, messages: list[dict], **kwargs) -> dict:
-        return (
+    def _payload(
+        self, messages: list[dict], *, max_tokens: int | None = None, rebuild_cache: bool = False, **kwargs
+    ) -> dict:
+        payload = (
             self.config.model_kwargs
             | kwargs
             | {
@@ -135,6 +142,14 @@ class LlamaCppModel:
                 "stream": True,
             }
         )
+        if max_tokens is not None:
+            key = "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
+            for name in ("max_tokens", "max_completion_tokens", "n_predict"):
+                payload.pop(name, None)
+            payload[key] = max_tokens
+        if rebuild_cache and self.config.token_counter is None:
+            payload["cache_prompt"] = False
+        return payload
 
     def count_tokens(self, messages: list[dict], **kwargs) -> int:
         """Count the actual chat template, including tool definitions and generation prefix."""
@@ -143,19 +158,28 @@ class LlamaCppModel:
             module, name = self.config.token_counter.split(":", 1)
             count = getattr(import_module(module), name)(payload)
         else:
-            prompt = self._context_request("apply-template", payload)["prompt"]
-            tokens = self._context_request(
-                "tokenize",
-                {
-                    "model": self.config.model_name,
-                    "content": prompt,
-                    "add_special": True,
-                    "parse_special": True,
-                },
-            )["tokens"]
-            if not isinstance(tokens, list) or any(type(token) is not int for token in tokens):
-                raise LlamaCppProtocolError("/tokenize must return a list of token IDs")
-            count = len(tokens)
+            data = self._context_request("v1/chat/completions/input_tokens", payload, optional=True)
+            if data is not None:
+                count = data.get("input_tokens")
+            else:
+                data = self._context_request("apply-template", payload)
+                if "n_tokens" in data:
+                    count = data["n_tokens"]
+                else:
+                    if not isinstance(data.get("prompt"), (str, list)):
+                        raise LlamaCppProtocolError("/apply-template must return n_tokens or a prompt")
+                    tokens = self._context_request(
+                        "tokenize",
+                        {
+                            "model": self.config.model_name,
+                            "content": data["prompt"],
+                            "add_special": True,
+                            "parse_special": True,
+                        },
+                    ).get("tokens")
+                    if not isinstance(tokens, list) or any(type(token) is not int for token in tokens):
+                        raise LlamaCppProtocolError("/tokenize must return a list of token IDs")
+                    count = len(tokens)
         if type(count) is not int or count < 0:
             raise LlamaCppProtocolError("Token counter must return a nonnegative integer")
         return count
@@ -344,14 +368,7 @@ class LlamaCppModel:
         **kwargs,
     ) -> dict:
         """One primary-model completion; compaction bypasses action parsing and execution."""
-        payload = self._payload(messages, **kwargs)
-        if max_tokens is not None:
-            key = "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
-            for name in ("max_tokens", "max_completion_tokens", "n_predict"):
-                payload.pop(name, None)
-            payload[key] = max_tokens
-        if rebuild_cache and self.config.token_counter is None:
-            payload["cache_prompt"] = False
+        payload = self._payload(messages, max_tokens=max_tokens, rebuild_cache=rebuild_cache, **kwargs)
         started = time.perf_counter()
         with self._request(payload, attempts=attempts) as response:
             response_json = self._read_response(response)

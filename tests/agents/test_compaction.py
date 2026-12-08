@@ -9,7 +9,7 @@ import pytest
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.environments.local import LocalEnvironment
 from minisweagent.exceptions import ContextLimitExceeded, LimitsExceeded
-from minisweagent.models.llamacpp_model import LlamaCppError, LlamaCppModel
+from minisweagent.models.llamacpp_model import LlamaCppError, LlamaCppHTTPError, LlamaCppModel, LlamaCppProtocolError
 from minisweagent.models.test_models import DeterministicModel, make_output
 
 
@@ -26,7 +26,14 @@ def count_payload(payload: dict) -> int:
 
 @pytest.fixture
 def context_api():
-    state = {"context": 16384, "responses": [], "calls": [], "saved_before_request": None}
+    state = {
+        "context": 16384,
+        "responses": [],
+        "calls": [],
+        "saved_before_request": None,
+        "routes": {},
+        "template": chat_prompt,
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -35,10 +42,18 @@ def context_api():
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             state["calls"].append((self.path, payload))
-            if self.path == "/tokenize" and state.get("no_tokenizer"):
+            if self.path in state["routes"]:
+                status, body = state["routes"][self.path]
+                self.reply(body, status=status)
+            elif self.path in {"/v1/chat/completions/input_tokens", "/tokenize"} and state.get("no_tokenizer"):
                 self.reply({}, status=404)
+            elif self.path == "/v1/chat/completions/input_tokens":
+                self.reply({"input_tokens": len(state["template"](payload).encode()) + 1})
             elif self.path == "/apply-template":
-                self.reply({"prompt": chat_prompt(payload)})
+                prompt = state["template"](payload)
+                self.reply(
+                    {"n_tokens": len(prompt.encode()) + 1} if state.get("template_count") else {"prompt": prompt}
+                )
             elif self.path == "/tokenize":
                 assert payload["add_special"] and payload["parse_special"]
                 self.reply({"tokens": [0, *payload["content"].encode()]})
@@ -61,10 +76,14 @@ def context_api():
                             }
                         ],
                         "usage": {
-                            "prompt_tokens": count_payload(payload),
+                            "prompt_tokens": len(state["template"](payload).encode()) + 1,
                             "completion_tokens": len((content + reason).encode()),
                         },
-                        "timings": {"prompt_n": count_payload(payload), "prompt_ms": 20, "predicted_per_second": 500},
+                        "timings": {
+                            "prompt_n": len(state["template"](payload).encode()) + 1,
+                            "prompt_ms": 20,
+                            "predicted_per_second": 500,
+                        },
                     }
                 )
 
@@ -164,6 +183,138 @@ def test_global_compaction_and_resume_preserve_history_tools_and_metrics(tmp_pat
     assert len(agent.compact(agent.active_messages)) == 3
     assert len(inference_calls(state)) == 2
     assert agent.execute_actions(message)[0]["extra"]["raw_output"] == "resumed\n"
+
+
+@pytest.mark.parametrize(
+    ("counter", "limit_key"),
+    [
+        (counter, key)
+        for counter in ("native", "template-count", "tokenize")
+        for key in ("max_tokens", "max_completion_tokens", "n_predict")
+    ],
+)
+def test_counts_match_final_payload_and_recount_changed_caps(tmp_path: Path, context_api, counter, limit_key):
+    model, state = context_api
+    model.config.model_kwargs = {
+        limit_key: 32768,
+        "tools": [{"type": "function", "function": {"name": "inspect"}}],
+        "reasoning_effort": "high",
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+
+    def budget_prompt(payload):
+        cap = payload.get("max_completion_tokens", payload.get("max_tokens", payload.get("n_predict")))
+        return chat_prompt(payload) + f"\nReasoning budget={cap}\n" + "budget " * (32768 // cap)
+
+    state["template"] = budget_prompt
+    if counter != "native":
+        state["routes"]["/v1/chat/completions/input_tokens"] = (404, {})
+        state["template_count"] = counter == "template-count"
+    state["responses"] = [
+        ("[1-3] Preserve λ-17; no network. A failed on encoding. Pending: B, tests.", "", "stop"),
+        ("```python\npass\n```", "", "stop"),
+    ]
+    agent = new_agent(tmp_path, model)
+    agent.messages = history()
+    agent.query()
+    assert len(inference_calls(state)) == 2
+    count_route = "/v1/chat/completions/input_tokens" if counter == "native" else "/apply-template"
+    cap_key = "max_completion_tokens" if limit_key == "max_completion_tokens" else "max_tokens"
+    counted = []
+    for path, payload in state["calls"]:
+        if path == count_route:
+            counted.append(payload)
+        elif path == "/v1/chat/completions":
+            assert counted[-1] == payload
+            caps = [item[cap_key] for item in counted if cap_key in item and item[cap_key] != 32768]
+            assert len(caps) > 1 and all(a > b for a, b in zip(caps, caps[1:]))
+            assert "n_predict" not in payload
+            assert payload["reasoning_effort"] == "high"
+            assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+            assert payload["tools"] == model.config.model_kwargs["tools"]
+            assert len(budget_prompt(payload).encode()) + 1 + payload[cap_key] + 128 <= state["context"]
+            counted.clear()
+    compaction, resumed = inference_calls(state)
+    assert compaction["tool_choice"] == "none" and resumed["cache_prompt"] is False
+    assert agent.compactions[0]["input_tokens"] == len(budget_prompt(compaction).encode()) + 1
+    assert agent.compactions[0]["resume_metrics"]["prefill_tokens"] == len(budget_prompt(resumed).encode()) + 1
+    paths = [path for path, _ in state["calls"]]
+    assert ("/tokenize" in paths) == (counter == "tokenize")
+    assert ("/apply-template" in paths) == (counter != "native")
+
+
+@pytest.mark.parametrize(("status", "count"), [(404, 0), (405, 321), (501, 81)])
+def test_missing_count_route_uses_template_count_or_exact_tokenization(context_api, status, count):
+    model, state = context_api
+    messages = [{"role": "user", "content": "Unicode λ; <special>"}]
+    state["routes"]["/v1/chat/completions/input_tokens"] = (status, {})
+    state["routes"]["/apply-template"] = (200, {"n_tokens": count, "prompt": "must not tokenize"})
+    assert model.count_tokens(messages, max_tokens=123) == count
+    assert [path for path, _ in state["calls"]] == ["/v1/chat/completions/input_tokens", "/apply-template"]
+    assert state["calls"][0][1] == state["calls"][1][1]
+    assert state["calls"][1][1]["max_tokens"] == 123
+    del state["routes"]["/apply-template"]
+    assert model.count_tokens(messages, max_tokens=321) == count_payload({"messages": messages})
+    assert state["calls"][-1] == (
+        "/tokenize",
+        {"model": "primary", "content": chat_prompt(state["calls"][-2][1]), "add_special": True, "parse_special": True},
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "route"),
+    [
+        (status, route)
+        for status in (400, 401, 403, 422, 429, 500, 503)
+        for route in ("/v1/chat/completions/input_tokens", "/apply-template")
+    ],
+)
+def test_count_errors_do_not_fall_back(context_api, status, route):
+    model, state = context_api
+    if route == "/apply-template":
+        state["routes"]["/v1/chat/completions/input_tokens"] = (404, {})
+    state["routes"][route] = (status, {"error": "invalid count request"})
+    with pytest.raises(LlamaCppHTTPError, match=f"HTTP {status}.*invalid count request"):
+        model.count_tokens([{"role": "user", "content": "test"}], max_tokens=123)
+    assert [path for path, _ in state["calls"]] == ["/v1/chat/completions/input_tokens"] + (
+        [route] if route == "/apply-template" else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("count", "route", "key"),
+    [
+        (count, route, key)
+        for count in (None, -1, True, 1.5, "12")
+        for route, key in (("/v1/chat/completions/input_tokens", "input_tokens"), ("/apply-template", "n_tokens"))
+    ],
+)
+def test_invalid_counts_do_not_fall_back(context_api, count, route, key):
+    model, state = context_api
+    if route == "/apply-template":
+        state["routes"]["/v1/chat/completions/input_tokens"] = (404, {})
+    state["routes"][route] = (200, {key: count, "prompt": "must not tokenize"})
+    with pytest.raises(LlamaCppProtocolError, match="nonnegative integer"):
+        model.count_tokens([{"role": "user", "content": "test"}])
+    assert state["calls"][-1][0] == route
+    assert len(state["calls"]) == (2 if route == "/apply-template" else 1)
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        ({}, "nonnegative integer"),
+        ([], "JSON object"),
+        ({"tokens": [1, 2]}, "nonnegative integer"),
+        ({"n_tokens": 2}, "nonnegative integer"),
+    ],
+)
+def test_malformed_native_count_response_does_not_fall_back(context_api, body, error):
+    model, state = context_api
+    state["routes"]["/v1/chat/completions/input_tokens"] = (200, body)
+    with pytest.raises(LlamaCppProtocolError, match=error):
+        model.count_tokens([{"role": "user", "content": "test"}])
+    assert len(state["calls"]) == 1
 
 
 @pytest.mark.parametrize(

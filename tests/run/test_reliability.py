@@ -14,6 +14,7 @@ import requests
 
 from minisweagent.models.llamacpp_model import LlamaCppModel, LlamaCppProtocolError
 from minisweagent.models.test_models import make_output
+from tests.agents.test_compaction import chat_prompt, count_payload
 from tests.run.test_setup import run_cli
 
 
@@ -37,7 +38,7 @@ def streaming_api():
         def reply(self, payload):
             auth = self.headers.get("Authorization")
             path = self.path.partition("?")[0]
-            context_path = path in {"/props", "/apply-template", "/tokenize"}
+            context_path = path in {"/props", "/v1/chat/completions/input_tokens", "/apply-template", "/tokenize"}
             if not context_path:
                 calls.append((self.command, self.path, auth, payload))
             if state["token"] and auth != f"Bearer {state['token']}":
@@ -48,6 +49,8 @@ def streaming_api():
                 body = (
                     {"default_generation_settings": {"n_ctx": 16384}}
                     if path == "/props"
+                    else {"input_tokens": count_payload(payload)}
+                    if path == "/v1/chat/completions/input_tokens"
                     else {"prompt": chat_prompt(payload)}
                     if path == "/apply-template"
                     else {"tokens": [0, *payload["content"].encode()]}
@@ -98,9 +101,6 @@ def streaming_api():
         release.set()
         server.shutdown()
         thread.join()
-
-
-from tests.agents.test_compaction import chat_prompt
 
 
 def test_setup_and_run_use_auth_and_keep_slow_active_streams_alive(tmp_path: Path, streaming_api):

@@ -171,13 +171,17 @@ class DefaultAgent:
         self._active_offset = len(self.messages)
         self.save(self.config.output_path)
         self._check_limits()
-        input_tokens = self.model.count_tokens(self._active_messages)
-        output_tokens = min(
-            self.model.output_budget(input_tokens),
-            int(self.model.context_window * self.config.compaction_trigger)
-            - max(input_tokens, self._history_tokens)
-            - self.model.config.context_margin,
-        )
+        rebuild_cache = bool(self.compactions and self.compactions[-1].get("awaiting_prefill"))
+        ceiling = int(self.model.context_window * self.config.compaction_trigger) - self.model.config.context_margin
+        output_tokens = min(self.model.output_budget(0), ceiling - self._history_tokens)
+        while output_tokens > 0:
+            input_tokens = self.model.count_tokens(
+                self._active_messages, max_tokens=output_tokens, rebuild_cache=rebuild_cache
+            )
+            available = min(self.model.output_budget(input_tokens), ceiling - max(input_tokens, self._history_tokens))
+            if output_tokens <= available:
+                break
+            output_tokens = available
         if output_tokens < 1:
             raise context_error(
                 "Active prompt leaves no generation headroom within model.context_window; history retained."
@@ -187,7 +191,7 @@ class DefaultAgent:
             self._active_messages,
             target=self.env.target,
             max_tokens=output_tokens,
-            rebuild_cache=bool(self.compactions and self.compactions[-1].get("awaiting_prefill")),
+            rebuild_cache=rebuild_cache,
         )
         self.add_messages(message)
         return message

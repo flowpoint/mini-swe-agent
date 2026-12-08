@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from minisweagent._vendor import yaml
-from tests.agents.test_compaction import chat_prompt
+from tests.agents.test_compaction import chat_prompt, count_payload
 from tests.run.test_setup import chat_response, run_cli
 
 
@@ -24,9 +24,11 @@ def self_signed_api():
 
         def reply(self, payload=None):
             path = self.path.split("?")[0]
-            if path not in {"/apply-template", "/tokenize"}:
+            if path not in {"/v1/chat/completions/input_tokens", "/apply-template", "/tokenize"}:
                 calls.append((self.command, path))
-            if path == "/apply-template":
+            if path == "/v1/chat/completions/input_tokens":
+                body = {"input_tokens": count_payload(payload)}
+            elif path == "/apply-template":
                 body = {"prompt": chat_prompt(payload)}
             elif path == "/tokenize":
                 body = {"tokens": [0, *payload["content"].encode()]}

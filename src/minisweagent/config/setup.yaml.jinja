@@ -13,7 +13,7 @@ model:
 {% if token_counter %}
   token_counter: {{ token_counter | tojson }}
 {% else %}
-  # token_counter: my_tokenizer:count  # Optional exact count(payload) hook; default: llama.cpp template/tokenizer APIs.
+  # token_counter: my_tokenizer:count  # Optional exact count(payload) hook; default: input_tokens API, then llama.cpp template/tokenizer.
 {% endif %}
   verify_ssl: {{ verify_ssl | tojson }}  # TLS certificate/hostname checks; false accepts invalid certificates.
 {% if api_key_env %}
